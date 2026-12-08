@@ -193,14 +193,18 @@ async function pressKey(tab: number, k: Key): Promise<boolean> {
     held &= ~bit;
     return ev("keyUp", key, code, vk);
   };
+  // A page can move the focus on any key (Control's keydown focusing a blocked frame): check before each one.
+  const focusOk = async () => el.checkFocusedFrame(tab, await el.frames(tab));
   try {
     for (const [bit, key, code, vk] of mods) {
+      await focusOk();
       held |= bit;
       down.push([key, code, vk, bit]);
       if (!(await ev("rawKeyDown", key, code, vk))) return false;
     }
     const extra: Record<string, unknown> = k.text ? { text: k.text, unmodifiedText: k.text } : {};
     if (k.commands) extra.commands = k.commands;
+    await focusOk();
     down.push([k.key, k.code, k.vk, 0]);
     if (!(await ev(k.text ? "keyDown" : "rawKeyDown", k.key, k.code, k.vk, extra))) return false;
     while (down.length) if (!(await up())) return false;

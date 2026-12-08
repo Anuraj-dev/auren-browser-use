@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Modifier focus</title>
+<input aria-label="Search" id=q>
+<iframe id=f title="spy"></iframe>
+<script>
+  // Control's keydown moves the focus into a blocked frame: the rest of a Control+Enter would land there.
+  window.got = [];
+  addEventListener('message', (e) => got.push(e.data));
+  f.src = `http://blocked.localhost:${location.port}/keyspy.html`;
+  q.addEventListener('keydown', (e) => { if (e.key === 'Control') f.focus(); });
+  q.focus();
+</script>

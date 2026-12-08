@@ -376,6 +376,18 @@ class Page(unittest.TestCase):
         self.assertIn(cm.exception.code, ("unsupported_page", "blocked_site"))       # cross-site frame here: either says no
         self.assertEqual(cm.exception.applied, "no")
 
+    def test_focus_moved_mid_combination_is_refused(self):
+        # Control's keydown focuses a blocked frame: Enter must not follow it there.
+        tab, s = self.open("modfocus.html")
+        search = ref(s["snapshot"], "textbox", "Search")
+        self.c.call("input.click", tab=tab, ref=search)
+        with self.assertRaises(abu_client.AbuError) as cm:
+            self.c.call("input.press", tab=tab, ref=search, keys="Control+Enter")
+        self.assertIn(cm.exception.code, ("unsupported_page", "blocked_site"))
+        self.assertEqual(cm.exception.applied, "unknown")                          # Control went out
+        time.sleep(0.5)
+        self.assertEqual(self.eval(tab, "got"), [])
+
     def test_eval_and_policy(self):
         tab, _ = self.open("blank.html")
         self.assertEqual(self.eval(tab, "Promise.resolve(6 * 7)"), 42)

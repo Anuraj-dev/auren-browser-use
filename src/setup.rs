@@ -404,9 +404,9 @@ fn safe_dir(dir: &Path) -> io::Result<()> {
         if std::fs::symlink_metadata(parent).is_err() {
             safe_dir(parent)?;
         } else {
-            // Existing parents: whoever can rename or replace one could redirect everything below it.
-            let real = std::fs::canonicalize(parent)?;
-            identity::secure_path(&real, true).map_err(|e| bad(&format!("is below a folder others can change ({e})")))?;
+            // Existing parents, as written (links followed and checked): whoever can rename or replace one
+            // could redirect everything below it.
+            identity::secure_path(parent, true).map_err(|e| bad(&format!("is below a folder others can change ({e})")))?;
         }
     }
     if std::fs::symlink_metadata(dir).is_err() {

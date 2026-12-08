@@ -299,10 +299,12 @@ pub fn private_dir(dir: &Path) -> bool {
         .is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0)
 }
 
-/// The standard secure-path check, from `/` down to `path`: no symlinks; every folder is ours or root's and
+/// The standard secure-path check, from `/` down to `path` as written: every folder is ours or root's and
 /// not writable by group or others (unless sticky and root's, like /tmp); the last part, a file, is a
 /// regular file of ours not writable by group or others (a folder, if `final_is_dir`, is checked as one on
-/// the way). After this only our own uid can swap something in the path.
+/// the way). A symlinked folder on the way counts only if the link is ours or root's (its folder already
+/// passed, so nobody else can repoint it) and where it leads passes too. The file itself may not be a link.
+/// After this only our own uid (or root) can swap something in the path.
 pub fn secure_path(path: &Path, final_is_dir: bool) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let me = unsafe { libc::getuid() };
@@ -312,10 +314,19 @@ pub fn secure_path(path: &Path, final_is_dir: bool) -> Result<(), String> {
         cur.push(part);
         let m = fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
         let bad = |why: &str| Err(format!("{} {why}", cur.display()));
+        let folder = i + 1 < parts.len() || final_is_dir;
         if m.file_type().is_symlink() {
-            return bad("is a symlink");
+            if !folder {
+                return bad("is a symlink");
+            }
+            if m.uid() != 0 && m.uid() != me {
+                return bad("is a symlink owned by another user");
+            }
+            cur = fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+            secure_path(&cur, true)?;
+            continue;
         }
-        if i + 1 < parts.len() || final_is_dir {
+        if folder {
             if !m.is_dir() {
                 return bad("isn't a folder");
             }
@@ -440,7 +451,12 @@ mod tests {
         assert_eq!(secure_path(&file, false), Ok(()));
         assert!(secure_path(&shut, true).is_ok());
         assert!(secure_path(&shut, false).unwrap_err().contains("regular file"));
-        assert!(secure_path(&t.join("link/f.txt"), false).unwrap_err().contains("symlink"));
+        assert_eq!(secure_path(&t.join("link/f.txt"), false), Ok(()));             // our link to a safe folder
+        assert!(secure_path(&t.join("link"), false).unwrap_err().contains("symlink")); // the file itself can't be a link
+        symlink(&open, t.join("to_open")).unwrap();
+        fs::write(open.join("h.txt"), "x").unwrap();
+        assert!(secure_path(&t.join("to_open/h.txt"), false).unwrap_err().contains("open can be written by others"));
+        assert!(secure_path(&open.join("../link/f.txt"), false).is_err());           // `..` through an unsafe folder
         let loose = open.join("g.txt");
         fs::write(&loose, "x").unwrap();
         assert!(secure_path(&loose, false).unwrap_err().contains("open can be written by others"));

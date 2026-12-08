@@ -13,7 +13,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | M4 | CLI and MCP | done: 9/9 Codex findings fixed; 37 unit + 12 CLI/MCP + 12 host tests pass |
 | M5 | TUI setup and status | done: `abu setup`, `abu doctor`, TUI; 12/12 Codex findings fixed; 47 unit + 24 integration tests pass |
 | M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
-| M7 | End-to-end tests in throwaway Chromium, final Codex security review | e2e done: 29 tests pass (two profiles at once, socket modes and no TCP listener, debugger attach/turn.end/idle detach, background open, CLI and MCP against a real browser); final Codex xhigh review: 7 findings fixed |
+| M7 | End-to-end tests in throwaway Chromium, final Codex security review | done: 34 e2e tests pass (two profiles at once, socket modes and no TCP listener, debugger attach/turn.end/idle detach, background open, CLI and MCP against a real browser); final Codex xhigh review: 7 findings fixed; medium re-check: 2 gaps fixed |
 
 ## Decisions
 
@@ -100,6 +100,9 @@ Notes on the fixes:
 - #3: frame loaderIds are re-read after extraction; a change discards the read (retry once, then `timeout`, applied "no"). Observations after actions return `kind: none, settled: false`. The test is probabilistic: 24/24 runs pass; it leaked on the first snapshot without the fix.
 - Found while verifying (mine): page-opened tabs used `tabs.onCreated`'s `openerTabId`. It was missing for popups and noopener links, and for a link clicked in a background tab it named the *active* tab, which could hand a tab to the wrong session. Holds now come from `webNavigation.onCreatedNavigationTarget.sourceTabId` only. Regression test: `test_page_opened_tabs_are_held`, which fails without the fix.
 - Limits left: dialog.answer checks only the main frame (a dialog from a blocked same-process subframe can be answered); opaque-origin detection matches Chrome's error text (fails closed if it changes).
+Medium re-check of the fixes: #1, #3, #4, #5, #7 and the openerTabId change judged sound. Two gaps, both fixed by me with tests that fail without the fix:
+- #2: a page could move the focus between a modifier and its key (Control's keydown focusing a blocked frame). `pressKey` now checks the focused frame before every keydown. Test: `test_focus_moved_mid_combination_is_refused`.
+- #6: setup checked canonicalized parents, so an unsafe folder before a symlink went unseen. `secure_path` now walks the path as written; a symlinked folder counts only if the link is ours or root's and its target passes. The final file may not be a link.
 Clean, per the review: network ingress, MCP containment, password handling, ownership and debugger races, extension ID.
 
 ## Findings while building
@@ -134,4 +137,4 @@ Sent to the M4 implementer: escape every page `<`; keep outcomes next to observa
 
 ## Next step
 
-M7 (e2e completeness + final xhigh security review), then HANDOFF.md.
+Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

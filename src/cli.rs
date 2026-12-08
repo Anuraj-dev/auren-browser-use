@@ -1,6 +1,7 @@
 //! The one-shot command line: each command is one request to the host.
 
 use crate::client::{CallError, Conn, Target, connections};
+use crate::setup;
 use base64::Engine;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -325,5 +326,89 @@ mod tests {
     #[test]
     fn observation_text_wins() {
         assert_eq!(render("input.click", &json!({"observation": {"text": "@@ x"}})), "@@ x");
+    }
+}
+
+/// `abu setup [browser]`: unpack the extension, register the host, and say how to load the extension.
+pub fn setup(browser: Option<&str>, force: bool) -> Result<(), String> {
+    let scan = setup::scan();
+    let me = setup::this_binary();
+    let chosen: Vec<&setup::BrowserState> = match browser {
+        Some(key) => {
+            let k = crate::identity::kind(&key.to_lowercase()).ok_or_else(|| {
+                let known: Vec<&str> = crate::identity::KINDS.iter().map(|k| k.key).collect();
+                format!("unknown browser {key:?} (known: {})", known.join(", "))
+            })?;
+            let b = scan.browsers.iter().find(|b| b.kind == k);
+            vec![b.ok_or_else(|| format!("{} isn't installed: no {} on PATH and no {}", k.name, k.commands[0], setup::tilde(&crate::identity::default_user_data_dir(k))))?]
+        }
+        None if scan.browsers.is_empty() => {
+            return Err("no Chromium browser found: install Brave, Chrome, Chromium, Edge, Vivaldi or Helium first".into());
+        }
+        None => scan.browsers.iter().collect(),
+    };
+    let changed = setup::unpack(&scan.ext_dir).map_err(|e| format!("can't unpack the extension to {}: {e}", scan.ext_dir.display()))?;
+    println!("Extension {} {}", if changed { "unpacked to" } else { "already up to date in" }, setup::tilde(&scan.ext_dir));
+    let (mut failed, mut load) = (false, vec![]);
+    for b in chosen {
+        if let Some(why) = &b.unsupported {
+            println!("{}: skipped. {why}", b.name());
+            continue;
+        }
+        match setup::register(&b.manifest_path, &me, force) {
+            Ok(()) => println!("{}: registered, wrote {}", b.name(), setup::tilde(&b.manifest_path)),
+            Err(e) => {
+                failed = true;
+                let hint = if matches!(e, setup::RegisterError::Foreign(_)) { format!(" Run `abu setup {} --force` to replace it.", b.kind.key) } else { String::new() };
+                println!("{}: not registered, {e}.{hint}", b.name());
+                continue;
+            }
+        }
+        if b.profiles.is_empty() || b.profiles.iter().any(|p| !matches!(p.ext, setup::Ext::On { .. })) {
+            load.push(b.name());
+        }
+    }
+    if !load.is_empty() {
+        println!("\nLoad the extension in {} (once per profile):", load.join(", "));
+        for (i, s) in setup::load_steps(&scan.ext_dir).iter().enumerate() {
+            println!("  {}. {s}", i + 1);
+        }
+    }
+    if failed { Err("some browsers were not set up".into()) } else { Ok(()) }
+}
+
+/// `abu doctor`: the status as text. True when a profile is connected and nothing is broken.
+pub fn doctor() -> bool {
+    let scan = setup::scan();
+    if scan.browsers.is_empty() {
+        println!("No Chromium browser found. Install Brave, Chrome, Chromium, Edge, Vivaldi or Helium, then run `abu setup`.");
+    }
+    for b in &scan.browsers {
+        println!("{}  {}", b.name(), b.status(&scan.ext_dir).label());
+        println!("  Data folder  {}", setup::tilde(&b.user_data_dir));
+        println!("  Host         {}", b.manifest.label());
+        for p in &b.profiles {
+            let who = if p.profile.email.is_empty() { p.profile.name.clone() } else { format!("{} ({})", p.profile.name, p.profile.email) };
+            println!("  Profile      {who}: {}", p.label());
+        }
+        print_problems(&b.problems(&scan.ext_dir));
+    }
+    print_problems(&scan.general_problems());
+    let ok = scan.healthy();
+    println!("\n{}", if ok { format!("{} connected.", match scan.connected() { 1 => "1 profile".into(), n => format!("{n} profiles") }) } else { "Not ready: no profile is connected, or something above is an error.".into() });
+    ok
+}
+
+fn print_problems(problems: &[setup::Problem]) {
+    for p in problems {
+        let tag = match p.level {
+            setup::Level::Error => "error",
+            setup::Level::Action => "to do",
+            setup::Level::Info => "note",
+        };
+        println!("  [{tag}] {}", p.text);
+        if !p.fix.is_empty() {
+            println!("          {}", p.fix);
+        }
     }
 }

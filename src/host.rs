@@ -137,6 +137,13 @@ impl Host {
                 }
             }
         }
+        let mut params = params;
+        if method == "files.set" {
+            match upload_paths(&self.config, &params) {
+                Ok(paths) => params["paths"] = json!(paths),
+                Err(m) => return refuse("upload_denied", &m),
+            }
+        }
         if in_flight.load(Ordering::Relaxed) >= MAX_IN_FLIGHT {
             return refuse("busy", "too many requests in flight on this connection");
         }
@@ -176,6 +183,29 @@ impl Host {
         });
         Ok((session.to_owned(), json!({"id": id, "result": result})))
     }
+}
+
+/// The files to upload, resolved (symlinks followed) and each inside one of `upload_dirs`.
+fn upload_paths(c: &Config, params: &Value) -> Result<Vec<String>, String> {
+    let paths = params.get("paths").and_then(Value::as_array).filter(|p| !p.is_empty());
+    let paths = paths.ok_or("files.set needs paths: a list of files")?;
+    if c.upload_dirs.is_empty() {
+        return Err("uploads are off: name the folders they may come from in upload_dirs (config.toml)".into());
+    }
+    paths
+        .iter()
+        .map(|p| {
+            let p = p.as_str().ok_or("paths must be strings")?;
+            let real = fs::canonicalize(p).map_err(|_| "a file to upload doesn't exist".to_owned())?;
+            if !real.is_file() {
+                return Err("only files can be uploaded".into());
+            }
+            if !c.upload_dirs.iter().any(|d| real.starts_with(d)) {
+                return Err("a file to upload isn't inside the folders in upload_dirs".into());
+            }
+            Ok(real.to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 /// Runs the host until the extension goes away.

@@ -8,11 +8,11 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 |---|---|---|
 | M0 | Research, architecture, protocol (Codex xhigh on the design) | done |
 | M1 | `abu host`, socket broker, identity | done: 11 unit + 12 integration tests pass; Codex findings handled |
-| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built and e2e-tested (incl. headed app window); Codex review pending |
-| M3 | Actions, snapshot and diff, read-back checks | built (Opus subagent), verified by me: 16 e2e tests pass; Codex review pending |
-| M4 | CLI and MCP | built (Sonnet subagent); 17 unit + 7 CLI + 12 host tests pass; verified live against Chromium by me; Codex review pending |
-| M5 | TUI setup and status | |
-| M6 | Python client, docs/auren-migration.md | |
+| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built, e2e-tested; Codex review (with M3): 16 findings, fixes in progress |
+| M3 | Actions, snapshot and diff, read-back checks | built, verified (16 e2e pass); Codex findings being fixed by the implementer |
+| M4 | CLI and MCP | built and verified live; Codex review: 9 findings, fixes in progress (same agent) |
+| M5 | TUI setup and status | built (Sonnet): `abu setup`, `abu doctor`, TUI; 30 unit tests incl. render tests at 80x24/60x20/tiny; Codex review pending |
+| M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
 | M7 | End-to-end tests in throwaway Chromium, final Codex security review | |
 
 ## Decisions
@@ -82,6 +82,12 @@ Deferred or skipped:
 - No modal scoping in snapshots.
 - Isolated-world handles are never pruned (small).
 
+### M2+M3 review (high), 16 findings (11 P1)
+Sent to the implementer to fix, with regression tests: guards checked at dispatch; typing bound to the field; clickable refs keyed on the displayed name; password read-back classification at read time; ownership changes through the tab queue; turn.end registering work on receipt; frame-policy on the actual focused/hit frame; policy gate right before dispatch (incl. dialog.answer); replies bound to their port; transactional attach; attachment journal for restarts; dialog/chooser state cleared on detach; CDP deadlines; key/mouse release in finally; fixed error messages; handle/bitmap release and bounded refs map. Outcome logged when it reports.
+
+### M4 review (high), 9 findings
+Sent to the M4 implementer: escape every page `<`; keep outcomes next to observations; deliver dialog/chooser events over MCP; `applied: unknown` on partial writes; wrap every browser result; strict JSON-RPC (no batches); liveness by connecting + peer pid; keep error data; `expect` over MCP. Outcome logged when it reports.
+
 ## Next step
 
-Handle Codex's M2+M3 findings; Codex review of M4; then M5 (TUI).
+Verify both fix rounds (cargo test, e2e), log outcomes, Codex review of M5, then M7 (e2e completeness + final security review).

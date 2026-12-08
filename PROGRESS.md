@@ -13,7 +13,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | M4 | CLI and MCP | done: 9/9 Codex findings fixed; 37 unit + 12 CLI/MCP + 12 host tests pass |
 | M5 | TUI setup and status | done: `abu setup`, `abu doctor`, TUI; 12/12 Codex findings fixed; 47 unit + 24 integration tests pass |
 | M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
-| M7 | End-to-end tests in throwaway Chromium, final Codex security review | |
+| M7 | End-to-end tests in throwaway Chromium, final Codex security review | e2e done: 29 tests pass (two profiles at once, socket modes and no TCP listener, debugger attach/turn.end/idle detach, background open, CLI and MCP against a real browser); final Codex xhigh review running |
 
 ## Decisions
 
@@ -85,6 +85,9 @@ All fixed and verified by me (cargo test: 47 + 12 + 12 pass, no warnings):
 Not testable without root: the another-uid branch of the folder check.
 
 ## Findings while building
+
+- The harness re-read XDG_RUNTIME_DIR after an earlier Browser had overwritten it, so a headed browser started after another test couldn't reach Wayland; it now keeps the real value from import time.
+- Plain `abu snapshot` prints page text with no untrusted marker; `--json` carries `untrusted: true` and MCP wraps it. Intended: the CLI's reader is a person.
 
 - Chromium rewrites its process title: `/proc/<pid>/cmdline` is one space-joined string, so `--user-data-dir` is
   parsed from either form, shortened at spaces until it names a real folder (`identity::user_data_dir_flag`).

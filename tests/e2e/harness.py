@@ -31,6 +31,7 @@ ABU = ROOT / "target" / "debug" / "abu"
 EXT = ROOT / "extension" / "dist"
 PAGES = Path(__file__).resolve().parent / "pages"
 EXT_ID = "donbilffiffmfmjlggnbhllhgelpdpim"
+REAL_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", "")      # before a Browser overrides it, for a relative WAYLAND_DISPLAY
 CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser")
 
 
@@ -64,7 +65,7 @@ class Browser:
                 self.env[k] = os.environ[k]
         wayland = self.env.get("WAYLAND_DISPLAY", "")
         if wayland and not wayland.startswith("/"):     # it's relative to the real XDG_RUNTIME_DIR, overridden below
-            self.env["WAYLAND_DISPLAY"] = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), wayland)
+            self.env["WAYLAND_DISPLAY"] = os.path.join(REAL_RUNTIME_DIR, wayland)
         (self.dir / "run").mkdir(mode=0o700)
         if self.config:
             (home / ".config/abu").mkdir(parents=True)
@@ -107,6 +108,10 @@ class Browser:
 
     def url(self, page: str) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}/{page}"
+
+    def abu(self, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+        """Runs the abu binary with this browser's environment (never the real HOME or sockets)."""
+        return subprocess.run([str(ABU), *args], env=self.env, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
     def new_connection(self, session: str) -> abu_client.Connection:
         return abu_client.Connection(self.host, session)

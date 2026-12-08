@@ -84,6 +84,18 @@ All fixed and verified by me (cargo test: 47 + 12 + 12 pass, no warnings):
 - Reload advice when the unpacked extension changed.
 Not testable without root: the another-uid branch of the folder check.
 
+### Final security review (xhigh), 7 findings (4 P1)
+All confirmed against the code and sent for fixing. Extension:
+1. about:blank popups inheriting a blocked origin pass the site lists.
+2. Ref-bound key presses skip the focused-frame check.
+3. A snapshot can return a document that navigated to a blocked site mid-extraction.
+Rust/Python:
+4. Clients don't check the socket folder's owner or the peer uid (/tmp fallback without XDG_RUNTIME_DIR).
+5. Upload paths race a replace via a folder another uid can write.
+6. Setup doesn't check existing parent folders.
+7. Python event queue unbounded.
+Clean, per the review: network ingress, MCP containment, password handling, ownership and debugger races, extension ID.
+
 ## Findings while building
 
 - The harness re-read XDG_RUNTIME_DIR after an earlier Browser had overwritten it, so a headed browser started after another test couldn't reach Wayland; it now keeps the real value from import time.

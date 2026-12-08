@@ -65,7 +65,8 @@ Every page method takes `tab` (a Chrome tab id) and needs the tab owned or claim
   `key` is the socket name without `.sock` (`brave.profile-2`). `email` is `""` when unknown.
 - `policy`: `{allow: [...], block: [...]}` as the host enforces it.
 
-**`status`** → `{identity, extension, attached: [tab], sessions: {name: [tab]}}`.
+**`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [tab]}}`.
+`file_access` is whether "Allow access to file URLs" is on (needed by `files.set`).
 
 **`turn.end`** → `{detached: [tab]}`. Detaches the debugger from the session's tabs (the "started debugging"
 bar goes away) and forgets nothing else. Also happens by itself after `idle_detach` seconds (default 30).
@@ -150,7 +151,8 @@ selection back.
 ### Files, dialogs, downloads
 
 **`files.set`** `{tab, ref, paths: [..]}` → `{files: [names]}`. Sets an `<input type=file>`'s files
-(`DOM.setFileInputFiles`); paths must exist and be readable by the user.
+(`DOM.setFileInputFiles`); paths must exist and be readable by the user. Needs "Allow access to file URLs"
+for the extension; without it the error is `cdp_error` with a message saying so.
 
 **`dialog.answer`** `{tab, accept, text?}` → `{}`. Answers the open alert/confirm/prompt/beforeunload.
 
@@ -180,3 +182,4 @@ answers `{id, result | error}` or sends `{event, params}`. Two methods exist onl
 - `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local` (see
   architecture.md, Identity).
 - `policy.set {allow, block, idle_detach}` → `{}`: sent once after identity, and again if the config changes.
+- `ping` → `{}`: the host's 20 s heartbeat, which keeps the service worker from going idle.

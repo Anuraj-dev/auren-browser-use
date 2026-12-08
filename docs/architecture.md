@@ -23,7 +23,8 @@ clients.
 One service worker plus one page script. No UI.
 
 - **host link**: `chrome.runtime.connectNative("dev.auren.abu")` at startup; reconnects with backoff (1 s →
-  60 s) when the host goes away. The open port keeps the service worker alive.
+  60 s) when the host goes away. An attached debugger pins the service worker; for idle time the host sends a
+  heartbeat every 20 s and a 30 s `chrome.alarms` alarm reconnects if the worker was stopped anyway.
 - **identity**: answers the host's probe by writing the nonce to `chrome.storage.local` (see Identity) and
   reports its version, its windows and, if granted, `chrome.identity.getProfileUserInfo` email.
 - **tabs**: lists every tab in every window (normal, app, popup) with window type. Keeps the ownership record
@@ -144,6 +145,13 @@ Pushed to every socket connection of the session that owns or claimed the tab (d
   agent sees them; the Python client leaves wrapping to Auren, which already does it.
 - Never closes a tab it didn't open; never kills a browser.
 
+## File uploads
+
+`DOM.setFileInputFiles` with local paths is refused ("Not allowed") unless the user turns on **Allow access to
+file URLs** for the extension (docs/research/chromium-platform.md §4). Setup asks for it, the extension reports
+`chrome.extension.isAllowedFileSchemeAccess()` in its status, and the doctor screen says when it's off.
+`files.set` fails with a clear error then; there's no in-page fallback in Phase 1.
+
 ## Setup
 
 `abu` (TUI) or `abu setup <browser>`:
@@ -151,7 +159,8 @@ Pushed to every socket connection of the session that owns or claimed the tab (d
 2. writes the native messaging manifest into each chosen browser's `NativeMessagingHosts` folder, pointing at
    this binary, with the extension's fixed ID in `allowed_origins`;
 3. unpacks the extension (embedded in the binary) to `$XDG_DATA_HOME/abu/extension/` and walks the user
-   through Load unpacked (Developer mode) in that browser; the manifest's `key` pins the extension ID;
+   through Load unpacked (Developer mode) and "Allow access to file URLs" in that browser; the manifest's `key`
+   pins the extension ID;
 4. shows live status: connected profiles, and for each browser what's missing and how to fix it.
 
 ## macOS

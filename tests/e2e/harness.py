@@ -1,0 +1,125 @@
+"""End-to-end harness: a throwaway Chromium with the extension and the real `abu host`.
+
+Everything lives in a fresh temp folder: user-data-dir, HOME and every XDG_* variable (the socket folder
+included), and the native messaging manifest (under the user-data-dir, where a custom-data-dir Chromium
+looks). Test pages are served from tests/e2e/pages on 127.0.0.1. Only processes started here are stopped.
+
+    with Browser() as b:                 # headless; Browser(headed=True) for app windows
+        tab = b.c.call("tabs.open", url=b.url("form.html"))["tab"]
+"""
+
+from __future__ import annotations
+
+import functools
+import http.server
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python"))
+import abu_client  # noqa: E402
+
+ABU = ROOT / "target" / "debug" / "abu"
+EXT = ROOT / "extension" / "dist"
+PAGES = Path(__file__).resolve().parent / "pages"
+EXT_ID = "donbilffiffmfmjlggnbhllhgelpdpim"
+CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser")
+
+
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+class Browser:
+    def __init__(self, headed: bool = False, session: str = "e2e", config: str = ""):
+        self.headed, self.session, self.config = headed, session, config
+        self.procs: list[subprocess.Popen] = []
+
+    def __enter__(self) -> "Browser":
+        assert CHROMIUM, "chromium isn't installed"
+        assert ABU.exists(), "build abu first: cargo build -j2"
+        assert (EXT / "manifest.json").exists(), "build the extension first: (cd extension && node build.mjs)"
+        self.dir = Path(tempfile.mkdtemp(prefix="abu-e2e-"))
+        home = self.dir / "home"
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_RUNTIME_DIR": str(self.dir / "run"),
+        }
+        for k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"):
+            if self.headed and k in os.environ:
+                self.env[k] = os.environ[k]
+        (self.dir / "run").mkdir(mode=0o700)
+        if self.config:
+            (home / ".config/abu").mkdir(parents=True)
+            (home / ".config/abu/config.toml").write_text(self.config)
+        self.udd = self.dir / "udd"
+        (self.udd / "NativeMessagingHosts").mkdir(parents=True)
+        (self.udd / "NativeMessagingHosts" / "dev.auren.abu.json").write_text(json.dumps({
+            "name": "dev.auren.abu", "description": "abu e2e", "path": str(ABU), "type": "stdio",
+            "allowed_origins": [f"chrome-extension://{EXT_ID}/"]}))
+        handler = functools.partial(_Quiet, directory=str(PAGES))
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.launch("about:blank")
+        os.environ["XDG_RUNTIME_DIR"] = self.env["XDG_RUNTIME_DIR"]     # for abu_client discovery
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not abu_client.connections():
+            time.sleep(0.1)
+        hosts = abu_client.connections()
+        assert hosts, "the extension never connected to abu host"
+        self.host = hosts[0]
+        self.c = abu_client.Connection(self.host, self.session)
+        return self
+
+    def launch(self, *args: str) -> subprocess.Popen:
+        """Starts Chromium on this user-data-dir (a second launch hands its args to the running one)."""
+        cmd = [CHROMIUM, f"--user-data-dir={self.udd}", "--no-first-run", "--no-default-browser-check",
+               "--disable-features=DisableLoadExtensionCommandLineSwitch", f"--load-extension={EXT}",
+               "--password-store=basic", "--disable-background-networking"]
+        if not self.headed:
+            cmd.append("--headless=new")
+        p = subprocess.Popen(cmd + list(args), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        self.procs.append(p)
+        return p
+
+    def app_window(self, url: str) -> None:
+        """Opens `url` as an --app window (headed only), like an Omarchy web app."""
+        assert self.headed, "app windows need Browser(headed=True)"
+        self.launch(f"--app={url}").wait(timeout=10)
+
+    def url(self, page: str) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/{page}"
+
+    def new_connection(self, session: str) -> abu_client.Connection:
+        return abu_client.Connection(self.host, session)
+
+    def __exit__(self, *exc) -> None:
+        try:
+            self.c.close()
+        except Exception:
+            pass
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.dir, ignore_errors=True)

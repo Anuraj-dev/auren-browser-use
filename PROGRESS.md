@@ -6,7 +6,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 
 | | Milestone | State |
 |---|---|---|
-| M0 | Research, architecture, protocol (Codex xhigh on the design) | review fixes applied; re-check pending |
+| M0 | Research, architecture, protocol (Codex xhigh on the design) | done |
 | M1 | `abu host`, socket broker, identity | identity + framing done (7 unit tests); host next |
 | M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | |
 | M3 | Actions, snapshot and diff, read-back checks | |
@@ -71,4 +71,11 @@ Deferred or skipped:
 
 ## Next step
 
-Codex medium re-check of the revised docs, then commit M0 and build `abu host` (M1).
+Build `abu host` (M1): socket folder checks, flock, probe with retries, relay, events, limits; tests with a fake extension over stdio.
+
+### M0 re-check (medium), 5 findings, all fixed in the docs
+- #7 frames: key presses check the focused frame; snapshots blank out blocked frames.
+- #23 downloads: `attribution: likely|unknown`, likely only with one candidate whose referrer is the tab's page.
+- turn.end vs a tab handed to another session: detach skips tabs another session now holds; detaching goes through the tab queue.
+- `replace: false`: caret moved to the end; the field must equal previous value + text.
+- `too_large` measured on the envelope the host sends to the extension.

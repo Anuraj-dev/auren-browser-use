@@ -190,7 +190,8 @@ running as the user. Concretely:
 - **Site lists** in `config.toml`. A pattern is a host (`example.com` matches it and its subdomains); `block`
   always wins; a non-empty `allow` means only those. Only `http`, `https` and `about:blank` pages can be
   acted on. Checked by the host for URLs it is asked to open, and by the extension before every page action
-  against the tab's URL and the target element's frame URL. A page that navigates itself to a blocked site
+  against the tab's URL and the URL of the frame acted in (the target's frame, or for a key press the focused
+frame). Snapshots replace a blocked frame's contents with `iframe "<origin>" [blocked]`. A page that navigates itself to a blocked site
   (a redirect, a link) can't be acted on there. This is not network containment: nothing stops a page loading
   what it loads.
 - **Untrusted text.** Page-derived strings (text, names, titles, URLs, dialog messages) are untrusted; results
@@ -210,8 +211,8 @@ running as the user. Concretely:
 
 ## Limits
 
-Per host: 16 client connections, 32 requests in flight per connection, requests up to 1 MiB (the native
-messaging limit, which they cross anyway), responses up to 64 MiB. A client whose event queue passes 256
+Per host: 16 client connections, 32 requests in flight per connection, requests whose envelope to the extension (after the host adds `session` and its own
+id) fits Chrome's 1 MiB limit, else `too_large`, responses up to 64 MiB. A client whose event queue passes 256
 events is disconnected. Snapshot extraction stops at 5,000 AX nodes per frame and says `truncated: true`.
 Screenshots are of the viewport, at most 4,096 px on the long side.
 

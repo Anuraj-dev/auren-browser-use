@@ -6,7 +6,8 @@ messaging. Both carry the same JSON objects; the host relays them, adds the call
 ## Transport
 
 **Socket** (`$XDG_RUNTIME_DIR/abu/<key>.sock`, mode 0600, same uid only): newline-delimited JSON, one UTF-8
-object per line. Requests up to 1 MiB, responses and events up to 64 MiB (screenshots). Up to 32 requests in
+object per line. Requests must fit Chrome's 1 MiB limit once the host has wrapped them for the extension
+(else `too_large`), responses and events up to 64 MiB (screenshots). Up to 32 requests in
 flight per connection; responses come back in any order, matched by `id`. Events arrive on the same
 connection between responses.
 
@@ -44,7 +45,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `bad_request` | malformed JSON, missing or wrong params |
 | `unknown_method` | no such method |
 | `no_hello` | `hello` wasn't sent first |
-| `too_large` | request over 1 MiB |
+| `too_large` | the request, as forwarded to the extension, is over 1 MiB |
 | `busy` | too many requests in flight on this connection |
 | `not_connected` | the extension went away (the socket closes right after) |
 | `not_ready` | the extension hasn't got its policy yet (retry in a moment) |
@@ -83,7 +84,9 @@ Every page and input method takes `tab` (a Chrome tab id) and needs the tab held
 
 **`turn.end`** → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
 tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
-included), resets focus emulation and interception, and clears `user_cancelled`. Requests sent after it start
+included, unless another session holds the tab now: its attachment is that session's), resets focus
+emulation and interception, and clears `user_cancelled`. Detaching goes through each tab's queue, so it never
+cuts into another session's action. Requests sent after it start
 the next turn. Also happens by itself after `idle_detach` seconds without page work (default 30).
 
 ### Tabs
@@ -152,14 +155,17 @@ against (`null` for `full`).
 
 **`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], expect?, expect_download?: false}`
 → `{delivered: true, download?, observation}`. `delivered`: the press and release reached the element.
-`expect_download: true` waits up to 60 s for a download that starts during the click, and returns
-`{id, path, state}` (or `ambiguous: true` if several started).
+`expect_download: true` waits up to 60 s for a download that starts during the click and returns
+`{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
+`attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
+page, else `"unknown"` (with every candidate listed).
 Trusted callers may also pass `{tab, x, y}` or `strategy: "script"` (not over MCP).
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
 `{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
 selects what it holds when `replace`, types with `Input.insertText`, then reads the field back: `ok` it holds
-the text (with `replace: false`, it ends with it); `lines` it holds it with line breaks joined; `differs` it
+the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
+plus the text); `lines` it holds it with line breaks joined; `differs` it
 holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
 presses Enter once in that field, only if `check` is `ok`.
 

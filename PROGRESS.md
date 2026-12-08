@@ -10,7 +10,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | M1 | `abu host`, socket broker, identity | done: 11 unit + 12 integration tests pass; Codex findings handled |
 | M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built and e2e-tested (incl. headed app window); Codex review pending |
 | M3 | Actions, snapshot and diff, read-back checks | built (Opus subagent), verified by me: 16 e2e tests pass; Codex review pending |
-| M4 | CLI and MCP | |
+| M4 | CLI and MCP | built (Sonnet subagent); 17 unit + 7 CLI + 12 host tests pass; verified live against Chromium by me; Codex review pending |
 | M5 | TUI setup and status | |
 | M6 | Python client, docs/auren-migration.md | |
 | M7 | End-to-end tests in throwaway Chromium, final Codex security review | |
@@ -84,4 +84,4 @@ Deferred or skipped:
 
 ## Next step
 
-Codex review of M2+M3 (high); then M4 (CLI and MCP).
+Handle Codex's M2+M3 findings; Codex review of M4; then M5 (TUI).

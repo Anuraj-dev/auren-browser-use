@@ -302,6 +302,9 @@ fn upload_paths(policy: &Value, params: &Value) -> Result<Vec<String>, String> {
         .iter()
         .map(|p| {
             let p = p.as_str().ok_or("paths must be strings")?;
+            if !Path::new(p).is_absolute() {
+                return Err("upload paths must be absolute".into());
+            }
             let real = fs::canonicalize(p).map_err(|_| "a file to upload doesn't exist".to_owned())?;
             if !real.is_file() {
                 return Err("only files can be uploaded".into());

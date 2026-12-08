@@ -1,0 +1,329 @@
+//! The one-shot command line: each command is one request to the host.
+
+use crate::client::{CallError, Conn, Target, connections};
+use base64::Engine;
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Args, Clone)]
+pub struct Opts {
+    /// Browser to use (brave, chrome, ...)
+    #[arg(short, long, global = true)]
+    pub browser: Option<String>,
+    /// Profile: folder, name or email
+    #[arg(short, long, global = true)]
+    pub profile: Option<String>,
+    /// Exact connection key (see `abu ls`)
+    #[arg(long, global = true)]
+    pub key: Option<String>,
+    /// Session that holds tabs (default: cli, or agent for `mcp`)
+    #[arg(short, long, global = true)]
+    pub session: Option<String>,
+    /// Print raw JSON results
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+impl Opts {
+    pub fn target(&self) -> Target {
+        Target { key: self.key.clone(), browser: self.browser.clone(), profile: self.profile.clone() }
+    }
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum Answer {
+    Accept,
+    Dismiss,
+}
+
+#[derive(Clone, ValueEnum)]
+pub enum Dir {
+    Down,
+    Up,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// List connected browser profiles.
+    Ls,
+    /// Connection and session status.
+    Status,
+    /// List every tab.
+    Tabs,
+    /// Open a URL in a new tab.
+    Open { url: String, /// Open it in the foreground
+        #[arg(long)] active: bool },
+    /// Take the user's tab into this session.
+    Claim { tab: u64 },
+    /// Drop a tab from this session.
+    Release { tab: u64 },
+    /// Close a tab this session opened.
+    Close { tab: u64 },
+    /// Select a tab in its window.
+    Activate { tab: u64 },
+    /// Go to a URL, or back, forward, reload.
+    Nav { tab: u64, target: String },
+    /// Print the page's accessibility snapshot.
+    Snapshot {
+        tab: u64,
+        /// Only interactive elements
+        #[arg(short, long)]
+        interactive: bool,
+        #[arg(long)]
+        max_chars: Option<u64>,
+    },
+    /// Describe one element.
+    Inspect { tab: u64, r#ref: String },
+    /// Click an element.
+    Click { tab: u64, r#ref: String, /// Wait for a download the click starts
+        #[arg(long)] download: bool },
+    /// Type into a field.
+    Type {
+        tab: u64,
+        r#ref: String,
+        text: String,
+        /// Keep what the field holds
+        #[arg(long)]
+        append: bool,
+        /// Press Enter afterwards
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Press a key combination, e.g. Enter or Control+A.
+    Press { tab: u64, keys: String, #[arg(long)] r#ref: Option<String> },
+    /// Scroll the page or an element.
+    Scroll { tab: u64, #[arg(value_enum, default_value = "down")] direction: Dir, #[arg(long)] r#ref: Option<String> },
+    /// Choose options of a select element.
+    Select { tab: u64, r#ref: String, #[arg(required = true)] values: Vec<String> },
+    /// Hover over an element.
+    Hover { tab: u64, r#ref: String },
+    /// Set files on a file input.
+    Upload { tab: u64, r#ref: String, #[arg(required = true)] paths: Vec<PathBuf> },
+    /// Answer a JavaScript dialog.
+    Dialog { tab: u64, dialog: String, #[arg(value_enum)] answer: Answer, #[arg(long)] text: Option<String> },
+    /// Save a PNG of the tab.
+    Screenshot {
+        tab: u64,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Draw the snapshot's refs on the image
+        #[arg(long)]
+        labels: bool,
+    },
+    /// List downloads.
+    Downloads,
+    /// Stream events as JSON lines until Ctrl-C.
+    Events,
+    /// End the turn: detach the debugger from this session's tabs.
+    EndTurn,
+    /// Send a raw request (trusted escape hatch).
+    Call { method: String, params: Option<String> },
+}
+
+pub fn run(cmd: Cmd, o: &Opts) -> Result<(), CallError> {
+    if matches!(cmd, Cmd::Ls) {
+        return ls(o.json);
+    }
+    let mut conn = connect(&o.target(), o.session.as_deref().unwrap_or("cli"), "abu-cli")?;
+    if matches!(cmd, Cmd::Events) {
+        loop {
+            if let Some(e) = conn.next_event(Duration::from_secs(3600))? {
+                println!("{e}");
+            }
+        }
+    }
+    let shot = match &cmd {
+        Cmd::Screenshot { tab, output, .. } => Some(output.clone().unwrap_or_else(|| format!("abu-{tab}.png").into())),
+        _ => None,
+    };
+    let (method, params) = request(&cmd)?;
+    let result = conn.call(method, params)?;
+    if o.json {
+        println!("{result}");
+    } else if let Some(path) = shot {
+        println!("{}", save_png(&result, path)?.display());
+    } else {
+        println!("{}", render(method, &result));
+    }
+    Ok(())
+}
+
+pub fn connect(t: &Target, session: &str, client: &str) -> Result<Conn, CallError> {
+    let hosts = connections();
+    Conn::connect(t.find(&hosts)?, session, client)
+}
+
+fn request(cmd: &Cmd) -> Result<(&'static str, Value), CallError> {
+    Ok(match cmd {
+        Cmd::Ls | Cmd::Events => unreachable!(),
+        Cmd::Status => ("status", json!({})),
+        Cmd::Tabs => ("tabs.list", json!({})),
+        Cmd::Open { url, active } => ("tabs.open", json!({"url": url, "active": active})),
+        Cmd::Claim { tab } => ("tabs.claim", json!({"tab": tab})),
+        Cmd::Release { tab } => ("tabs.release", json!({"tab": tab})),
+        Cmd::Close { tab } => ("tabs.close", json!({"tab": tab})),
+        Cmd::Activate { tab } => ("tabs.activate", json!({"tab": tab})),
+        Cmd::Nav { tab, target } if ["back", "forward", "reload"].contains(&target.as_str()) => {
+            ("page.navigate", json!({"tab": tab, "action": target}))
+        }
+        Cmd::Nav { tab, target } => ("page.navigate", json!({"tab": tab, "url": target})),
+        Cmd::Snapshot { tab, interactive, max_chars } => {
+            let mut p = json!({"tab": tab, "interactive": interactive});
+            if let Some(n) = max_chars {
+                p["max_chars"] = json!(n);
+            }
+            ("page.snapshot", p)
+        }
+        Cmd::Inspect { tab, r#ref } => ("page.inspect", json!({"tab": tab, "ref": r#ref})),
+        Cmd::Click { tab, r#ref, download } => {
+            let mut p = json!({"tab": tab, "ref": r#ref});
+            if *download {
+                p["expect_download"] = json!(true);
+            }
+            ("input.click", p)
+        }
+        Cmd::Type { tab, r#ref, text, append, submit } => {
+            ("input.type", json!({"tab": tab, "ref": r#ref, "text": text, "replace": !append, "submit": submit}))
+        }
+        Cmd::Press { tab, keys, r#ref } => {
+            let mut p = json!({"tab": tab, "keys": keys});
+            if let Some(r) = r#ref {
+                p["ref"] = json!(r);
+            }
+            ("input.press", p)
+        }
+        Cmd::Scroll { tab, direction, r#ref } => {
+            let d = if matches!(direction, Dir::Up) { "up" } else { "down" };
+            let mut p = json!({"tab": tab, "direction": d});
+            if let Some(r) = r#ref {
+                p["ref"] = json!(r);
+            }
+            ("input.scroll", p)
+        }
+        Cmd::Select { tab, r#ref, values } => ("input.select", json!({"tab": tab, "ref": r#ref, "values": values})),
+        Cmd::Hover { tab, r#ref } => ("input.hover", json!({"tab": tab, "ref": r#ref})),
+        Cmd::Upload { tab, r#ref, paths } => {
+            let abs = paths
+                .iter()
+                .map(|p| std::path::absolute(p).map(|p| p.to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| CallError::new("bad_request", e.to_string()))?;
+            ("files.set", json!({"tab": tab, "ref": r#ref, "paths": abs}))
+        }
+        Cmd::Dialog { tab, dialog, answer, text } => {
+            let mut p = json!({"tab": tab, "dialog": dialog, "accept": matches!(answer, Answer::Accept)});
+            if let Some(t) = text {
+                p["text"] = json!(t);
+            }
+            ("dialog.answer", p)
+        }
+        Cmd::Screenshot { tab, labels, .. } => ("page.screenshot", json!({"tab": tab, "labels": labels})),
+        Cmd::Downloads => ("downloads.list", json!({})),
+        Cmd::EndTurn => ("turn.end", json!({})),
+        // Leaked: the process runs one request, and the other methods are 'static.
+        Cmd::Call { method, params } => {
+            let p = match params {
+                Some(s) => serde_json::from_str(s).map_err(|e| CallError::new("bad_request", format!("params aren't JSON: {e}")))?,
+                None => json!({}),
+            };
+            (Box::leak(method.clone().into_boxed_str()), p)
+        }
+    })
+}
+
+fn save_png(result: &Value, path: PathBuf) -> Result<PathBuf, CallError> {
+    let data = result["data"].as_str().unwrap_or("");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| CallError::new("internal", format!("bad screenshot data: {e}")))?;
+    std::fs::write(&path, bytes).map_err(|e| CallError::new("internal", format!("can't write {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// One line per connection, or a hint when there is none.
+pub fn ls_text(hosts: &[crate::client::Host]) -> String {
+    if hosts.is_empty() {
+        return "no browser is connected: open a browser that has the abu extension".into();
+    }
+    let rows: Vec<[&str; 4]> = hosts.iter().map(|h| [&*h.key, &*h.browser_name, &*h.profile_name, &*h.email]).collect();
+    table(&rows)
+}
+
+fn ls(json: bool) -> Result<(), CallError> {
+    let hosts = connections();
+    if json {
+        let v: Vec<Value> = hosts
+            .iter()
+            .map(|h| json!({"key": h.key, "browser": h.browser, "browser_name": h.browser_name, "profile_dir": h.profile_dir, "profile_name": h.profile_name, "email": h.email}))
+            .collect();
+        println!("{}", Value::Array(v));
+    } else {
+        println!("{}", ls_text(&hosts));
+    }
+    Ok(())
+}
+
+fn table<const N: usize>(rows: &[[&str; N]]) -> String {
+    let widths: Vec<usize> = (0..N).map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0)).collect();
+    rows.iter()
+        .map(|r| {
+            let cells: Vec<String> = r.iter().enumerate().map(|(i, c)| format!("{c:<w$}", w = widths[i])).collect();
+            cells.join("  ").trim_end().to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Human text for a result: tabs as lines, a snapshot's text, an observation's text, else pretty JSON.
+pub fn render(method: &str, result: &Value) -> String {
+    if method == "tabs.list" {
+        let tabs = result["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let ids: Vec<String> = tabs.iter().map(|t| t["tab"].to_string()).collect();
+        let held: Vec<String> = tabs
+            .iter()
+            .map(|t| match t["held"].as_object() {
+                Some(h) => format!("{}:{}", h["session"].as_str().unwrap_or("?"), h["how"].as_str().unwrap_or("?")),
+                None => "-".into(),
+            })
+            .collect();
+        let rows: Vec<[String; 4]> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let s = |k: &str| t[k].as_str().unwrap_or("").to_owned();
+                [ids[i].clone(), s("window_type"), held[i].clone(), format!("{} — {}", s("title"), s("url"))]
+            })
+            .collect();
+        let rows: Vec<[&str; 4]> = rows.iter().map(|r| [&*r[0], &*r[1], &*r[2], &*r[3]]).collect();
+        return if rows.is_empty() { "no tabs".into() } else { table(&rows) };
+    }
+    if method == "page.snapshot" {
+        if let Some(s) = result["snapshot"].as_str() {
+            return if result["truncated"] == true { format!("{s}\n[truncated]") } else { s.to_owned() };
+        }
+    }
+    match result["observation"]["text"].as_str() {
+        Some(t) if !t.is_empty() => t.to_owned(),
+        _ => serde_json::to_string_pretty(result).unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_are_aligned() {
+        let r = json!({"tabs": [
+            {"tab": 5, "window_type": "normal", "held": null, "title": "A", "url": "https://a"},
+            {"tab": 412, "window_type": "app", "held": {"session": "cli", "how": "opened"}, "title": "B", "url": "https://b"}]});
+        assert_eq!(render("tabs.list", &r), "5    normal  -           A — https://a\n412  app     cli:opened  B — https://b");
+    }
+
+    #[test]
+    fn observation_text_wins() {
+        assert_eq!(render("input.click", &json!({"observation": {"text": "@@ x"}})), "@@ x");
+    }
+}

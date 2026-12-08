@@ -227,13 +227,17 @@ export function press(tab: number, session: string, p: P) {
     if (p.ref !== undefined) {
       t = await el.resolve(tab, p.ref, fs);
       if (!(await el.callOn(tab, t, FOCUSED_IN))) fail("not_focused", "the focus isn't in that field", "no");
-    } else await el.checkFocusedFrame(tab, fs);
+    }
+    // the focus may be in a frame inside the field (the page can put a blocked frame there): keys go there
+    await el.checkFocusedFrame(tab, fs);
     await el.checkExpect(tab, p.expect, t, fs);
     const w = await watch(tab);
     let armed: el.Armed | null = null;
     try {
-      if (t) armed = await el.arm(tab, session, t, p.expect, { types: KEY_EVENTS, focus: true });
-      else {
+      if (t) {
+        armed = await el.arm(tab, session, t, p.expect, { types: KEY_EVENTS, focus: true });
+        await el.checkFocusedFrame(tab, await el.frames(tab));
+      } else {
         const now = await el.gate(tab, session);
         await el.checkFocusedFrame(tab, now);
         await el.checkExpect(tab, p.expect, null, now);
@@ -338,12 +342,14 @@ export function type(tab: number, session: string, p: P) {
       }
 
       const selectAll = parseKeys("Control+A");
+      // right before keys or text go out: they go to the focused frame, which must be allowed too
+      const focusGate = async () => el.checkFocusedFrame(tab, await el.gate(tab, session, t));
       const fill = async (how: "insert" | "exec") => {
-        await el.gate(tab, session, t);
+        await focusGate();
         sent();
         if (focus === "in" && replace && !(await pressKey(tab, selectAll))) return false;
         if (focus === "in") await el.callOn(tab, t, CARET, [replace]);
-        await el.gate(tab, session, t);
+        await focusGate();
         if (how === "insert") return dispatch(tab, "Input.insertText", { text });
         if (!(await el.callOn(tab, t, `function(text) { if (!${armed!.holds}) return false; document.execCommand('insertText', false, text); return true; }`, [text]))) {
           changedBefore(hadExpect);
@@ -366,7 +372,7 @@ export function type(tab: number, session: string, p: P) {
       if (got.r === "differs" && !secret) result.value = got.now!.slice(0, 4000);
       if (submit && got.r === "ok") {
         if ((await focusOf(true)) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
-        await el.gate(tab, session, t);
+        await focusGate();
         if (await pressKey(tab, parseKeys("Enter"))) await keysLanded(armed, hadExpect);
       }
       return await finish(tab, session, w, result);

@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Focus wrap</title>
+<div id=box role=textbox aria-label="Notes" tabindex=0><iframe id=f title="inner"></iframe></div>
+<script>
+  // The focus goes to a blocked frame inside the textbox: keys aimed at the textbox would land there.
+  f.onload = () => f.focus();
+  f.src = `http://blocked.localhost:${location.port}/inner.html`;
+</script>

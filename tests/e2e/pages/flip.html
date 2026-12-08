@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Flip</title>
+<script>
+  // Moves between the allowed host and the blocked one every few milliseconds, as a redirect can mid-snapshot.
+  const blocked = location.hostname === 'blocked.localhost';
+  document.write(blocked ? '<button>Blocked secret</button>' : '<button>Allowed</button>');
+  setTimeout(() => location.replace(`http://${blocked ? '127.0.0.1' : 'blocked.localhost'}:${location.port}/flip.html`), 20);
+</script>

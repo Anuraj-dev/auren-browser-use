@@ -13,7 +13,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | M4 | CLI and MCP | done: 9/9 Codex findings fixed; 37 unit + 12 CLI/MCP + 12 host tests pass |
 | M5 | TUI setup and status | done: `abu setup`, `abu doctor`, TUI; 12/12 Codex findings fixed; 47 unit + 24 integration tests pass |
 | M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
-| M7 | End-to-end tests in throwaway Chromium, final Codex security review | e2e done: 29 tests pass (two profiles at once, socket modes and no TCP listener, debugger attach/turn.end/idle detach, background open, CLI and MCP against a real browser); final Codex xhigh review running |
+| M7 | End-to-end tests in throwaway Chromium, final Codex security review | e2e done: 29 tests pass (two profiles at once, socket modes and no TCP listener, debugger attach/turn.end/idle detach, background open, CLI and MCP against a real browser); final Codex xhigh review: 7 findings fixed |
 
 ## Decisions
 
@@ -85,7 +85,7 @@ All fixed and verified by me (cargo test: 47 + 12 + 12 pass, no warnings):
 Not testable without root: the another-uid branch of the folder check.
 
 ### Final security review (xhigh), 7 findings (4 P1)
-All confirmed against the code and sent for fixing. Extension:
+All confirmed against the code, all fixed and verified by me (cargo test 49 + 12 + 12; e2e 33 pass, twice). Extension:
 1. about:blank popups inheriting a blocked origin pass the site lists.
 2. Ref-bound key presses skip the focused-frame check.
 3. A snapshot can return a document that navigated to a blocked site mid-extraction.
@@ -94,6 +94,12 @@ Rust/Python:
 5. Upload paths race a replace via a folder another uid can write.
 6. Setup doesn't check existing parent folders.
 7. Python event queue unbounded.
+Notes on the fixes:
+- #1: CDP's frame tree reports `securityOrigin: "://"` for about: documents. The inherited origin comes from `Storage.getStorageKeyForFrame`. Opaque falls back to the parent or to about:blank; unknown fails closed. `dialog.answer` on an about:blank tab uses the main frame's storage key, because `Page.getFrameTree` hangs while a dialog is open.
+- #2: `type` had the same shape and gets the focused-frame check before each send too.
+- #3: frame loaderIds are re-read after extraction; a change discards the read (retry once, then `timeout`, applied "no"). Observations after actions return `kind: none, settled: false`. The test is probabilistic: 24/24 runs pass; it leaked on the first snapshot without the fix.
+- Found while verifying (mine): page-opened tabs used `tabs.onCreated`'s `openerTabId`. It was missing for popups and noopener links, and for a link clicked in a background tab it named the *active* tab, which could hand a tab to the wrong session. Holds now come from `webNavigation.onCreatedNavigationTarget.sourceTabId` only. Regression test: `test_page_opened_tabs_are_held`, which fails without the fix.
+- Limits left: dialog.answer checks only the main frame (a dialog from a blocked same-process subframe can be answered); opaque-origin detection matches Chrome's error text (fails closed if it changes).
 Clean, per the review: network ingress, MCP containment, password handling, ownership and debugger races, extension ID.
 
 ## Findings while building

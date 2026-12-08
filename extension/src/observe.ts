@@ -3,7 +3,7 @@
  * return it as a line diff against that baseline (or in full). docs/architecture.md, Page model.
  */
 import { onCdpEvent, openDialog } from "./debugger";
-import { frames, inFrame, mainFrame, sleep } from "./element";
+import { frames, inFrame, mainFrame, navigated, sleep } from "./element";
 import { allows } from "./policy";
 import * as refs from "./refs";
 import * as snapshot from "./snapshot";
@@ -24,7 +24,7 @@ chrome.tabs.onRemoved.addListener((tab) => {
 
 /** A snapshot that becomes the session's baseline for the tab. */
 export async function take(session: string, tab: number, opts: snapshot.Options) {
-  const snap = await snapshot.read(tab, opts);
+  const snap = (await snapshot.read(tab, opts)) ?? navigated();
   const b: Baseline = { opts, revision: ++revisions, text: snap.text, doc: snap.doc, refs: snap.refs };
   baselines.set(`${session}|${tab}`, b);
   return { snap, revision: b.revision };
@@ -93,13 +93,15 @@ export async function observe(session: string, tab: number, settled: boolean): P
   if (openDialog(tab)) return none(false);
   const url = await chrome.tabs.get(tab).then((t) => t.url ?? "", () => "");
   if (!allows(url)) return none(); // gone, or now on a page that may not be read
-  let snap: snapshot.Snapshot;
+  let snap: snapshot.Snapshot | null;
   try {
     snap = await snapshot.read(tab, b?.opts ?? DEFAULT);
   } catch (e: any) {
     if (e?.code === "dialog_open") return none(false);
+    if (e?.code === "blocked_site") return none(); // an about:blank page with a blocked origin
     throw e;
   }
+  if (!snap) return none(false); // the page kept navigating while it was read
   const next: Baseline = { opts: b?.opts ?? DEFAULT, revision: ++revisions, text: snap.text, doc: snap.doc, refs: snap.refs };
   const full = (): Observation => ({ kind: "full", base: null, revision: next.revision, text: snap.text, settled });
   baselines.set(k, next);

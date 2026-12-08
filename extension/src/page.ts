@@ -81,6 +81,7 @@ export async function inspect(tab: number, _session: string, p: P) {
   if (!f.password && f.value !== null) out.value = f.value;
   const form = await el.formId(tab, t);
   if (form) out.form = form;
+  if (!(await el.unchanged(tab, [t.frame]))) el.navigated(); // what was read may be another document's
   return out;
 }
 
@@ -110,7 +111,7 @@ export async function screenshot(tab: number, session: string, p: P) {
 
 /** The capture is of the page the gate allowed only if no other document came in meanwhile. */
 async function sameDocument(tab: number, session: string, doc: string) {
-  if (el.mainFrame(await el.gate(tab, session)).loaderId !== doc) fail("timeout", "the page navigated while abu was reading it: try again");
+  if (el.mainFrame(await el.gate(tab, session)).loaderId !== doc) el.navigated();
 }
 
 async function draw(tab: number, session: string, p: P, data: string, mime: string, bitmap: ImageBitmap, quality: number) {
@@ -166,6 +167,12 @@ export async function evaluate(tab: number, session: string, p: P) {
 export async function answer(tab: number, session: string, p: P) {
   const t = await tabs.held(tab, session);
   el.checkPage(t.url ?? ""); // a dialog of a page that may not be acted on isn't answered either
+  if (t.url === "about:blank" && debug.openDialog(tab)) {
+    // judged by its origin (maybe its opener's), read browser-side: the dialog blocks the page itself
+    const id = (await chrome.debugger.getTargets()).find((x) => x.tabId === tab && x.type === "page")?.id ?? "";
+    const main = { id, url: t.url, loaderId: "", origin: await el.inheritedOrigin(tab, id) };
+    if (!el.frameAllowed(main, new Map())) fail("blocked_site", "this site is blocked by the site lists");
+  }
   const w = await watch(tab);
   try {
     await debug.answerDialog(tab, String(p.dialog), p.accept, p.text);

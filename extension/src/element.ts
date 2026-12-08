@@ -51,14 +51,42 @@ export async function frames(tab: number): Promise<Map<string, Frame>> {
     for (const c of t.childFrames ?? []) walk(c);
   };
   walk((await send(tab, "Page.getFrameTree")).frameTree);
+  for (const f of out.values()) if (f.url.startsWith("about:")) f.origin = await inheritedOrigin(tab, f.id);
   return out;
+}
+
+/**
+ * The origin an about:blank or about:srcdoc document has (its creator's), which the frame tree doesn't give
+ * ("://"). The frame's storage key does, browser-side (so even while a dialog blocks the page). "null" when
+ * the origin is opaque, "" when it can't be told (judged as not allowed).
+ */
+export async function inheritedOrigin(tab: number, frameId: string): Promise<string> {
+  try {
+    return new URL((await cdp(tab, "Storage.getStorageKeyForFrame", { frameId })).storageKey).origin;
+  } catch (e: any) {
+    return /opaque origin/.test(e?.data?.detail ?? "") ? "null" : "";
+  }
 }
 
 export const mainFrame = (fs: Map<string, Frame>) => [...fs.values()].find((f) => !f.parentId)!;
 
-/** Site policy for a frame; about:blank and about:srcdoc frames are their parent's. */
+/** Whether every frame read from still shows the document it showed (none navigated meanwhile). */
+export async function unchanged(tab: number, read: Iterable<Frame>): Promise<boolean> {
+  const now = await frames(tab);
+  return [...read].every((f) => now.get(f.id)?.loaderId === f.loaderId);
+}
+
+export const navigated = (): never => fail("timeout", "the page navigated while abu was reading it: try again", "no");
+
+/**
+ * Site policy for a frame. An about:blank or about:srcdoc document (a popup or frame its creator fills) is
+ * judged by the origin it inherited (frames() reads it), like a page at that origin; only an opaque origin
+ * falls back to its parent's verdict, or for a top-level page to about:blank's.
+ */
 export function frameAllowed(f: Frame, fs: Map<string, Frame>): boolean {
-  if (f.url.startsWith("about:") && f.parentId && fs.has(f.parentId)) return frameAllowed(fs.get(f.parentId)!, fs);
+  if (!f.url.startsWith("about:")) return allows(f.url);
+  if (f.origin !== "null") return allows(f.origin);
+  if (f.parentId && fs.has(f.parentId)) return frameAllowed(fs.get(f.parentId)!, fs);
   return allows(f.url);
 }
 

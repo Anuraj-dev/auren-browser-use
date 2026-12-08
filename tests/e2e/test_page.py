@@ -35,14 +35,16 @@ class Page(unittest.TestCase):
 
     # --- helpers ---
 
-    def event(self, name: str, tab: int, timeout: float = 10) -> dict:
+    def event(self, name: str, tab: int | None, timeout: float = 10, **match) -> dict:
+        """The next `name` event for `tab` (any tab if None) whose params also match `match`."""
         end = time.monotonic() + timeout
         while True:
             e = self.c.next_event(timeout=max(0.01, end - time.monotonic()))
             if e is None:
                 raise AssertionError("connection closed")
-            if e["event"] == name and e["params"].get("tab") == tab:
-                return e["params"]
+            p = e["params"]
+            if e["event"] == name and tab in (None, p.get("tab")) and all(p.get(k) == v for k, v in match.items()):
+                return p
 
     def open(self, page: str) -> tuple[int, dict]:
         """A fresh background tab on a test page, and its first snapshot."""
@@ -148,6 +150,15 @@ class Page(unittest.TestCase):
 
         listed = {t["tab"]: t for t in self.c.call("tabs.list")["tabs"]}
         self.assertFalse(listed[tab]["active"])                              # all of this in a background tab
+
+    def test_page_opened_tabs_are_held(self):
+        tab, s = self.open("newtab.html")
+        for name in ("New tab", "Without opener"):                # noopener: Chrome doesn't name the opener tab
+            self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "link", name))
+            new = self.event("tab.opened", tab=None, opener=tab)
+            self.addCleanup(self.close_if_ours, new["tab"])
+            listed = {t["tab"]: t for t in self.c.call("tabs.list")["tabs"]}
+            self.assertEqual(listed[new["tab"]]["held"], {"session": "e2e", "how": "opened"}, name)
 
     def test_download_and_trusted_clicks(self):
         tab, s = self.open("click.html")
@@ -352,6 +363,19 @@ class Page(unittest.TestCase):
         o = self.c.call("input.click", tab=tab, ref=inner)["observation"]
         self.assertIn('button "Inner pressed"', o["text"])
 
+    def test_ref_press_into_blocked_frame_is_refused(self):
+        # A textbox holding a blocked frame that takes the focus: the focus is inside the textbox, keys go to the frame.
+        tab, s = self.open("focuswrap.html")
+        notes = ref(s["snapshot"], "textbox", "Notes")
+        end = time.monotonic() + 10
+        while not self.eval(tab, "document.activeElement === f"):
+            self.assertLess(time.monotonic(), end, "the frame never took the focus")
+            time.sleep(0.1)
+        with self.assertRaises(abu_client.AbuError) as cm:
+            self.c.call("input.press", tab=tab, ref=notes, keys="a")
+        self.assertIn(cm.exception.code, ("unsupported_page", "blocked_site"))       # cross-site frame here: either says no
+        self.assertEqual(cm.exception.applied, "no")
+
     def test_eval_and_policy(self):
         tab, _ = self.open("blank.html")
         self.assertEqual(self.eval(tab, "Promise.resolve(6 * 7)"), 42)
@@ -396,6 +420,62 @@ class SameProcessFrames(unittest.TestCase):
             with self.assertRaises(abu_client.AbuError) as cm:
                 b.c.call("input.press", tab=tab, keys="a")
             self.assertEqual((cm.exception.code, cm.exception.applied), ("blocked_site", "no"))
+
+
+class BlockedDocuments(unittest.TestCase):
+    """Documents a URL check alone would let through: a popup with its opener's origin, a frame that moves mid-read."""
+
+    @classmethod
+    def setUpClass(cls):
+        # popups without a click, and frames of other sites in the page's process (so a blocked one could be read)
+        cls.b = Browser(config='block = ["blocked.localhost"]\n', args=("--disable-popup-blocking", "--disable-site-isolation-trials")).__enter__()
+        cls.c = cls.b.c
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.__exit__(None, None, None)
+
+    event, fails, close_if_ours = Page.event, Page.fails, Page.close_if_ours
+
+    def test_about_blank_popup_with_blocked_origin(self):
+        # The opener moves itself to the blocked host, then fills an about:blank popup through the DOM: the popup's
+        # URL is about:blank, its origin the blocked site's.
+        opener = self.c.call("tabs.open", url=self.b.url("popup.html"))["tab"]
+        self.addCleanup(self.close_if_ours, opener)
+        end = time.monotonic() + 10
+        while not (pops := [t["tab"] for t in self.c.call("tabs.list")["tabs"] if t["title"] == "Popup"]):
+            self.assertLess(time.monotonic(), end, "the popup never opened")
+            time.sleep(0.1)
+        pop = pops[0]
+        self.c.call("tabs.claim", tab=pop)                  # held already as opened by the opener's session; claiming is a no-op
+        for method, params in [("page.snapshot", {}), ("page.eval", {"expression": "document.body.innerText"}),
+                               ("page.screenshot", {}), ("input.press", {"keys": "a"})]:
+            e = self.fails("blocked_site", method, tab=pop, **params)
+            self.assertNotIn("Blocked secret", json.dumps(e.data))
+        self.assertEqual(e.applied, "no")
+        d = self.event("dialog.opened", pop)
+        self.assertEqual(d["message"], "Blocked dialog")
+        e = self.fails("blocked_site", "dialog.answer", tab=pop, dialog=d["dialog"], accept=True)
+        self.assertEqual(e.applied, "no")
+
+    def test_frame_moving_to_a_blocked_site_mid_read(self):
+        # The frame goes back and forth between an allowed and a blocked site while the page is read: a read whose
+        # frame got another document is thrown away, never returned under the old document's verdict.
+        tab = self.c.call("tabs.open", url=self.b.url("flipper.html"))["tab"]
+        self.event("page.loaded", tab)
+        self.addCleanup(self.close_if_ours, tab)
+        self.c.call("tabs.activate", tab=tab)               # a background tab's timers run once a second: keep it flipping
+        changed = 0
+        for i in range(40):                                 # most reads find the frame blocked (not read): go on until one races
+            if changed and i >= 10:
+                break
+            try:
+                self.assertFalse("Blocked secret" in self.c.call("page.snapshot", tab=tab)["snapshot"], "a blocked document was read")
+            except abu_client.AbuError as e:
+                self.assertEqual(e.code, "timeout", e.message)
+                changed += 1
+            self.assertFalse("Blocked secret" in self.c.call("input.press", tab=tab, keys="Escape")["observation"]["text"], "a blocked document was read")
+        self.assertGreater(changed, 0)                      # the race did happen, and the post-check caught it
 
 
 class Races(unittest.TestCase):

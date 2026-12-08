@@ -124,16 +124,20 @@ export async function activate(session: string, tab: number) {
   return {};
 }
 
-/** Page-opened tabs (target=_blank, window.open) belong to whoever holds the opener. */
+/** Page-opened tabs (target=_blank, window.open, noopener too) belong to whoever holds the tab that opened them.
+ * The source comes from webNavigation: `tabs.onCreated`'s `openerTabId` is a tab-strip hint that can name the
+ * active tab instead of the one whose page opened the new tab, which would hand the tab to the wrong session. */
+async function adopt(tab: number, opener: number, url: string) {
+  await load();
+  const h = holds.get(opener);
+  if (!h || holds.has(tab)) return;
+  holds.set(tab, { session: h.session, how: "opened", opened_by: h.session });
+  await save();
+  emit("tab.opened", { tab, opener, url, untrusted: true }, h.session);
+}
+
 export function watch() {
-  chrome.tabs.onCreated.addListener(async (t) => {
-    await load();
-    const h = t.openerTabId !== undefined ? holds.get(t.openerTabId) : undefined;
-    if (!h || t.id === undefined || holds.has(t.id)) return;
-    holds.set(t.id, { session: h.session, how: "opened", opened_by: h.session });
-    await save();
-    emit("tab.opened", { tab: t.id, opener: t.openerTabId, url: t.pendingUrl ?? t.url ?? "", untrusted: true }, h.session);
-  });
+  chrome.webNavigation.onCreatedNavigationTarget.addListener((d) => adopt(d.tabId, d.sourceTabId, d.url));
   chrome.tabs.onRemoved.addListener(async (tab) => {
     await load();
     const h = holds.get(tab);

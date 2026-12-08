@@ -3,7 +3,8 @@
  * joined to DOM facts by backendDOMNodeId, plus clickable elements the AX tree misses. One node per line,
  * names and values JSON-quoted so page text can't break a line or forge one.
  */
-import { frameAllowed, frames, mainFrame, send, type Frame } from "./element";
+import { fail } from "./errors";
+import { frameAllowed, frames, mainFrame, send, unchanged, type Frame } from "./element";
 import { allows } from "./policy";
 import * as refs from "./refs";
 
@@ -67,9 +68,16 @@ async function domFacts(tab: number): Promise<Map<number, DomFact>> {
 interface Mint { frame: Frame; back: number; role: string }
 interface Line { depth: number; s: string; shown?: string; label?: string; mint?: Mint; textKey?: string; raw?: string }
 
-export async function read(tab: number, opts: Options): Promise<Snapshot> {
+/** A snapshot, or null when a frame it read from got another document meanwhile (twice: read once more). */
+export async function read(tab: number, opts: Options): Promise<Snapshot | null> {
+  return (await extract(tab, opts)) ?? extract(tab, opts);
+}
+
+async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
   const fs = await frames(tab);
   const main = mainFrame(fs);
+  // an about:blank page whose origin (its opener's) is blocked; other pages were judged by their URL (withPage)
+  if (main.url.startsWith("about:") && !frameAllowed(main, fs)) fail("blocked_site", "this site is blocked by the site lists");
   const m = await refs.minter(tab);
   m.documents(new Map([...fs.values()].map((f) => [f.id, f.loaderId])));
   const reachable = (f: Frame): boolean => frameAllowed(f, fs) && (!f.parentId || (fs.has(f.parentId) && reachable(fs.get(f.parentId)!)));
@@ -203,6 +211,8 @@ export async function read(tab: number, opts: Options): Promise<Snapshot> {
     });
     if (r) l.label = refs.joinText(r.nodes.map((x: any) => String(x.name?.value ?? "")));
   }
+  // What was read was judged by the documents the frames showed at the start: a new one may be blocked.
+  if (!(await unchanged(tab, [...trees.keys()].map((id) => fs.get(id)!)))) return null;
   // Refs are minted only for what is shown.
   let text = "";
   const shownRefs: Snapshot["refs"] = {};

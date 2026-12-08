@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Flipper</title>
+<iframe id=f src="flip.html" title="flip"></iframe>
+<div id=lines></div>
+<script>
+  // Enough text that reading the top document takes a while: the frame moves on meanwhile.
+  for (let i = 0; i < 3000; i++) lines.append(Object.assign(document.createElement('p'), {textContent: `Line ${i}`}));
+</script>

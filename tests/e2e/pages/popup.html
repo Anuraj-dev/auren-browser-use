@@ -1,0 +1,15 @@
+<!doctype html>
+<title>Popup opener</title>
+<script>
+  // Served on 127.0.0.1, it moves itself to the blocked host. There it opens an about:blank popup and fills it
+  // through the DOM (document.write would give the popup this page's URL): the popup keeps its URL and has this origin.
+  if (location.hostname !== 'blocked.localhost') location.replace(`http://blocked.localhost:${location.port}/popup.html`);
+  else {
+    const w = window.open('about:blank');
+    w.document.title = 'Popup';
+    w.document.body.innerHTML = '<p>Blocked secret</p><input aria-label=Field>';
+    const s = w.document.createElement('script');
+    s.textContent = 'setTimeout(() => alert("Blocked dialog"), 2000)';
+    w.document.body.append(s);
+  }
+</script>

@@ -1,6 +1,6 @@
 //! A client of the host socket: discovery of live hosts, selection, and a blocking connection.
 
-use crate::{identity::socket_dir, proto};
+use crate::{identity::{private_dir, socket_dir}, proto};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
@@ -80,10 +80,15 @@ fn alive(pid: i32) -> bool {
 /// (a reused pid, or a stale socket nobody listens on, fails this).
 fn answers(socket: &Path, pid: i32) -> bool {
     let Ok(s) = UnixStream::connect(socket) else { return false };
+    peer(&s).is_some_and(|c| c.pid == pid && c.uid == unsafe { libc::getuid() })
+}
+
+/// Who is on the other end of a socket.
+fn peer(s: &UnixStream) -> Option<libc::ucred> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-    rc == 0 && cred.pid == pid
+    (rc == 0).then_some(cred)
 }
 
 /// Every live host: a sidecar whose socket accepts a connection from the process the sidecar names.
@@ -92,6 +97,9 @@ pub fn connections() -> Vec<Host> {
 }
 
 fn connections_in(dir: &Path) -> Vec<Host> {
+    if !private_dir(dir) {
+        return vec![]; // someone else could have made it
+    }
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut sides: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     sides.sort();
@@ -182,6 +190,9 @@ impl Conn {
     /// Like `connect`, with `timeout` for each read and write (for probes that must not hang).
     pub fn connect_within(host: &Host, session: &str, client: &str, timeout: Duration) -> Result<Conn, CallError> {
         let w = UnixStream::connect(&host.socket).map_err(|e| CallError::new("not_connected", format!("can't reach {}: {e}", host.key)))?;
+        if !peer(&w).is_some_and(|c| c.uid == unsafe { libc::getuid() }) {
+            return Err(CallError::new("not_connected", format!("{} isn't run by this user: not talking to it", host.key)));
+        }
         let r = w.try_clone().map_err(|e| CallError::new("internal", e.to_string()))?;
         w.set_read_timeout(Some(timeout)).ok();
         w.set_write_timeout(Some(timeout)).ok();
@@ -369,6 +380,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("abu-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let mut listeners = vec![];
         for (name, pid) in [("good", std::process::id() as i64), ("reused", 1), ("dead", 999_999_999), ("nosock", std::process::id() as i64)] {
             if name != "nosock" {
@@ -377,8 +389,16 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.json")), json!({"key": name, "pid": pid}).to_string()).unwrap();
         }
         let keys: Vec<String> = connections_in(&dir).into_iter().map(|h| h.key).collect();
+        // The same folder, open to others or reached through a symlink, is not trusted.
+        let link = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let via_link = connections_in(&link).len();
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let open = connections_in(&dir).len();
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&link);
         assert_eq!(keys, ["good"]);
+        assert_eq!((via_link, open), (0, 0));
     }
 
     #[test]

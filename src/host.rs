@@ -312,6 +312,7 @@ fn upload_paths(policy: &Value, params: &Value) -> Result<Vec<String>, String> {
             if !dirs.iter().any(|d| real.starts_with(d)) {
                 return Err("a file to upload isn't inside the folders in upload_dirs".into());
             }
+            identity::secure_path(&real, false).map_err(|e| format!("not uploading: another user could swap the file or a folder above it ({e})"))?;
             Ok(real.to_string_lossy().into_owned())
         })
         .collect()
@@ -449,8 +450,7 @@ fn socket_dir() -> Result<PathBuf, String> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("can't create {}: {e}", dir.display())),
     }
-    let m = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
-    if !m.file_type().is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
+    if !identity::private_dir(&dir) {
         return Err(format!("{} must be a folder of this user's with mode 0700: refusing to use it", dir.display()));
     }
     Ok(dir)

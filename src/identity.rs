@@ -291,6 +291,55 @@ pub fn socket_dir() -> PathBuf {
     }
 }
 
+/// True if `dir` is a real folder (not a symlink) of this user's with no group or other permission bits.
+/// The one rule for the socket folder, for the host that creates it and for the clients that trust it.
+pub fn private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o077 == 0)
+}
+
+/// The standard secure-path check, from `/` down to `path`: no symlinks; every folder is ours or root's and
+/// not writable by group or others (unless sticky and root's, like /tmp); the last part, a file, is a
+/// regular file of ours not writable by group or others (a folder, if `final_is_dir`, is checked as one on
+/// the way). After this only our own uid can swap something in the path.
+pub fn secure_path(path: &Path, final_is_dir: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::getuid() };
+    let mut cur = PathBuf::new();
+    let parts: Vec<_> = path.components().collect();
+    for (i, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let m = fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        let bad = |why: &str| Err(format!("{} {why}", cur.display()));
+        if m.file_type().is_symlink() {
+            return bad("is a symlink");
+        }
+        if i + 1 < parts.len() || final_is_dir {
+            if !m.is_dir() {
+                return bad("isn't a folder");
+            }
+            if m.uid() != 0 && m.uid() != me {
+                return bad("belongs to another user");
+            }
+            if m.mode() & 0o022 != 0 && !(m.mode() & 0o1000 != 0 && m.uid() == 0) {
+                return bad("can be written by others");
+            }
+        } else {
+            if !m.is_file() {
+                return bad("isn't a regular file");
+            }
+            if m.uid() != me {
+                return bad("belongs to another user");
+            }
+            if m.mode() & 0o022 != 0 {
+                return bad("can be written by others");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +419,33 @@ mod tests {
         let b = Browser { kind: k, user_data_dir: default_user_data_dir(k), default_dir: true, pid: 1 };
         assert_eq!(key(&b, "Profile 2"), "brave.profile-2");
         assert_eq!(key(&b, "Default"), "brave.default");
+    }
+
+    #[test]
+    fn private_dirs_and_secure_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let set = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let t = tmp("secure");
+        let (open, shut, file) = (t.join("open"), t.join("shut"), t.join("shut/f.txt"));
+        fs::create_dir_all(&open).unwrap();
+        fs::create_dir_all(&shut).unwrap();
+        fs::write(&file, "x").unwrap();
+        set(&t, 0o700);
+        set(&open, 0o777);
+        set(&shut, 0o700);
+        set(&file, 0o600);
+        assert!(private_dir(&shut) && !private_dir(&open) && !private_dir(&file));
+        symlink(&shut, t.join("link")).unwrap();
+        assert!(!private_dir(&t.join("link")));
+        assert_eq!(secure_path(&file, false), Ok(()));
+        assert!(secure_path(&shut, true).is_ok());
+        assert!(secure_path(&shut, false).unwrap_err().contains("regular file"));
+        assert!(secure_path(&t.join("link/f.txt"), false).unwrap_err().contains("symlink"));
+        let loose = open.join("g.txt");
+        fs::write(&loose, "x").unwrap();
+        assert!(secure_path(&loose, false).unwrap_err().contains("open can be written by others"));
+        set(&file, 0o666);
+        assert!(secure_path(&file, false).unwrap_err().contains("f.txt can be written by others"));
+        assert!(secure_path(&t.join("missing"), false).is_err());
     }
 }

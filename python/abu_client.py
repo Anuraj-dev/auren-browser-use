@@ -17,11 +17,14 @@ import json
 import os
 import queue
 import socket
+import stat
+import struct
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 PROTOCOL = 1
+MAX_EVENTS = 256  # events kept for a caller that hasn't asked yet; the oldest go first
 
 
 class AbuError(Exception):
@@ -76,10 +79,21 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _private_dir(folder: Path) -> bool:
+    """A real folder (not a symlink) of this user's with no group or other permission bits."""
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+
+
 def connections() -> list[Host]:
     """Every live host (one per connected browser profile), by key."""
     out = []
     folder = socket_dir()
+    if not _private_dir(folder):
+        return out  # someone else could have made it
     for side in sorted(folder.glob("*.json")):
         sock = side.with_suffix(".sock")
         try:
@@ -120,11 +134,16 @@ class Connection:
             self._sock.connect(self.host.socket)
         except OSError as e:
             raise NotConnected(f"can't reach {self.host.key}: {e}") from None
+        _pid, uid, _gid = struct.unpack("3i", self._sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.getuid():
+            self._sock.close()
+            raise NotConnected(f"{self.host.key} isn't run by this user: not talking to it")
         self._file = self._sock.makefile("rb")
         self._lock = threading.Lock()
         self._next = 0
         self._waiting: dict[int, queue.Queue] = {}
         self.events: queue.Queue = queue.Queue()
+        self.dropped = 0  # events discarded because the queue was full
         self._closed = False
         threading.Thread(target=self._read, daemon=True).start()
         self.hello = self.call("hello", session=self.session, client="abu_client.py")
@@ -136,7 +155,7 @@ class Connection:
             for line in self._file:
                 msg = json.loads(line)
                 if "event" in msg:
-                    self.events.put(msg)
+                    self._push_event(msg)
                     continue
                 with self._lock:
                     q = self._waiting.pop(msg.get("id"), None)
@@ -150,6 +169,16 @@ class Connection:
         for q in waiting.values():
             q.put(None)
         self.events.put(None)
+
+    def _push_event(self, msg: dict) -> None:
+        with self._lock:
+            if self.events.qsize() >= MAX_EVENTS:
+                try:
+                    self.events.get_nowait()
+                    self.dropped += 1
+                except queue.Empty:
+                    pass
+            self.events.put(msg)
 
     def call(self, method: str, timeout: float = 90, **params):
         """Sends one request and returns its result; raises AbuError for an error reply."""

@@ -397,11 +397,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// A folder we may write into: ours, not a symlink, writable by nobody else. Missing folders (and missing
-/// parents) are created, then held to the same rule.
+/// parents) are created, then held to the same rule; existing parents must pass `identity::secure_path`.
 fn safe_dir(dir: &Path) -> io::Result<()> {
     let bad = |why: &str| io::Error::other(format!("{} {why}", dir.display()));
-    if let Some(parent) = dir.parent().filter(|p| std::fs::symlink_metadata(p).is_err()) {
-        safe_dir(parent)?;
+    if let Some(parent) = dir.parent() {
+        if std::fs::symlink_metadata(parent).is_err() {
+            safe_dir(parent)?;
+        } else {
+            // Existing parents: whoever can rename or replace one could redirect everything below it.
+            let real = std::fs::canonicalize(parent)?;
+            identity::secure_path(&real, true).map_err(|e| bad(&format!("is below a folder others can change ({e})")))?;
+        }
     }
     if std::fs::symlink_metadata(dir).is_err() {
         std::fs::DirBuilder::new().mode(0o755).create(dir).map_err(|e| bad(&format!("can't be created: {e}")))?;
@@ -623,6 +629,22 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn existing_parents_must_be_secure() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tmp("parents");
+        let open = t.join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = safe_dir(&open.join("ext")).unwrap_err().to_string();
+        assert!(err.contains("below a folder others can change"), "{err}");
+        assert!(!open.join("ext").exists());
+        let fine = t.join("fine");
+        fs::create_dir_all(&fine).unwrap();
+        fs::set_permissions(&fine, fs::Permissions::from_mode(0o755)).unwrap();
+        safe_dir(&fine.join("a/b/ext")).unwrap();
     }
 
     fn brave() -> &'static Kind {

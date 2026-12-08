@@ -34,14 +34,14 @@ pub fn write_frame(w: &mut impl Write, v: &Value) -> io::Result<()> {
     w.flush()
 }
 
-/// One NDJSON line, or None at end of stream. A line over MAX_MESSAGE is an error.
-pub fn read_line(r: &mut impl BufRead) -> io::Result<Option<Value>> {
+/// One NDJSON line, or None at end of stream. A line over `max` bytes is an error.
+pub fn read_line(r: &mut impl BufRead, max: usize) -> io::Result<Option<Value>> {
     let mut buf = Vec::new();
-    let n = r.take(MAX_MESSAGE as u64 + 1).read_until(b'\n', &mut buf)?;
+    let n = r.take(max as u64 + 1).read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > MAX_MESSAGE {
+    if buf.len() > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
     }
     serde_json::from_slice(&buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -86,8 +86,8 @@ mod tests {
         write_line(&mut buf, &json!({"id": 1})).unwrap();
         write_line(&mut buf, &json!({"id": 2})).unwrap();
         let mut r = io::BufReader::new(&buf[..]);
-        assert_eq!(read_line(&mut r).unwrap(), Some(json!({"id": 1})));
-        assert_eq!(read_line(&mut r).unwrap(), Some(json!({"id": 2})));
-        assert_eq!(read_line(&mut r).unwrap(), None);
+        assert_eq!(read_line(&mut r, MAX_MESSAGE).unwrap(), Some(json!({"id": 1})));
+        assert_eq!(read_line(&mut r, MAX_MESSAGE).unwrap(), Some(json!({"id": 2})));
+        assert_eq!(read_line(&mut r, MAX_MESSAGE).unwrap(), None);
     }
 }

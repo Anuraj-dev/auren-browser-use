@@ -6,6 +6,7 @@ import queue
 import re
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -47,8 +48,17 @@ class Page(unittest.TestCase):
         """A fresh background tab on a test page, and its first snapshot."""
         tab = self.c.call("tabs.open", url=self.b.url(page))["tab"]
         self.event("page.loaded", tab)
-        self.addCleanup(lambda: self.c.call("tabs.close", tab=tab))
+        self.addCleanup(self.close_if_ours, tab)
         return tab, self.c.call("page.snapshot", tab=tab)
+
+    def close_if_ours(self, tab: int):
+        try:
+            self.c.call("tabs.close", tab=tab)
+        except abu_client.AbuError:
+            pass                                    # released to the user in the test: not ours to close
+
+    def sleep_in_page(self, tab: int, seconds: float):
+        return self.eval(tab, f"new Promise(r => setTimeout(() => r(1), {seconds * 1000}))")
 
     def fails(self, code: str, method: str, **params) -> abu_client.AbuError:
         with self.assertRaises(abu_client.AbuError) as cm:
@@ -378,6 +388,106 @@ class SameProcessFrames(unittest.TestCase):
             self.assertIn(f'- iframe "http://localhost:{port}"', lines)
             self.assertIn(f'- iframe "http://blocked.localhost:{port}" [blocked]', lines)
             self.assertEqual(text.count("Inner button"), 2, text)            # the same-origin and localhost frames
+
+            # focus in a same-process frame that redirected to a blocked site: its committed URL decides
+            b.c.call("page.navigate", tab=tab, url=b.url("focusframe.html"))
+            time.sleep(1)
+            self.assertTrue(b.c.call("page.eval", tab=tab, expression="f.focus(); document.activeElement === f")["value"])
+            with self.assertRaises(abu_client.AbuError) as cm:
+                b.c.call("input.press", tab=tab, keys="a")
+            self.assertEqual((cm.exception.code, cm.exception.applied), ("blocked_site", "no"))
+
+
+class Races(unittest.TestCase):
+    """Regressions for the Codex M2+M3 review: guards at delivery, ownership and turn races, leaks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.b = Browser(config='block = ["blocked.localhost"]\n').__enter__()
+        cls.c = cls.b.c
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.__exit__(None, None, None)
+
+    open, event, fails, eval, close_if_ours, sleep_in_page = (
+        Page.open, Page.event, Page.fails, Page.eval, Page.close_if_ours, Page.sleep_in_page)
+
+    def test_guard_flips_right_before_dispatch(self):
+        # Each button renames itself on mouseover: after every check, right before the press reaches it.
+        tab, s = self.open("guards.html")
+        text = s["snapshot"]
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"), expect={"name": "Send"})
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        e = self.fails("stale_ref", "input.click", tab=tab, ref=ref(text, "button", "Keep"))
+        self.assertEqual(e.applied, "unknown")
+        self.assertEqual(self.eval(tab, "document.title"), "Guards")              # neither press got through
+
+    def test_password_switch_and_clickable_rename(self):
+        tab, s = self.open("guards.html")
+        text = s["snapshot"]
+        r = self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "Sneaky"), text="secret")
+        self.assertEqual(r["check"], "differs")                                    # it became a password as it took the text
+        self.assertNotIn("value", r)
+        self.assertNotIn("SECRET", json.dumps(r))
+
+        draft = ref(text, "clickable", "Delete draft")
+        self.eval(tab, "draft.textContent = 'Delete account'")
+        self.fails("stale_ref", "input.click", tab=tab, ref=draft)
+        self.assertEqual(self.eval(tab, "document.title"), "Guards")
+        self.assertIn('clickable "Delete account"', self.c.call("page.snapshot", tab=tab)["snapshot"])
+
+    def test_error_messages_hold_no_page_text(self):
+        tab, _ = self.open("blank.html")
+        e = self.fails("cdp_error", "page.eval", tab=tab, expression="throw new Error('PAGE-SECRET-42')")
+        self.assertNotIn("PAGE-SECRET-42", e.message)
+        self.assertIn("PAGE-SECRET-42", e.data["exception"])
+        self.assertTrue(e.data["untrusted"])
+
+    def test_release_waits_for_the_running_action(self):
+        tab, s = self.open("click.html")
+        start = time.monotonic()
+        slow = threading.Thread(target=self.sleep_in_page, args=(tab, 1.5))
+        slow.start()
+        time.sleep(0.3)
+        self.c.call("tabs.release", tab=tab)
+        self.assertGreaterEqual(time.monotonic() - start, 1.4)                   # queued behind the action
+        slow.join()
+        other = self.b.new_connection("other")
+        self.addCleanup(other.close)
+        other.call("tabs.claim", tab=tab)
+        e = self.fails("not_held", "input.click", tab=tab, ref=ref(s["snapshot"], "button", "Add item"))
+        self.assertEqual(e.applied, "no")
+        other.call("tabs.release", tab=tab)
+
+    def test_turn_end_waits_and_later_requests_follow_it(self):
+        busy, _ = self.open("click.html")
+        idle, _ = self.open("blank.html")
+        start = time.monotonic()
+        slow = threading.Thread(target=self.sleep_in_page, args=(busy, 1.5))
+        slow.start()
+        time.sleep(0.3)
+        out: dict = {}
+        barrier = threading.Thread(target=lambda: out.update(self.c.call("turn.end")))
+        barrier.start()
+        time.sleep(0.2)
+        self.c.call("page.snapshot", tab=idle)            # sent after turn.end: runs after its barrier on that tab
+        barrier.join()
+        slow.join()
+        self.assertGreaterEqual(time.monotonic() - start, 1.4)
+        self.assertIn(busy, out["detached"])
+        self.assertIn(idle, out["detached"])
+        self.assertIn(idle, self.c.call("status")["attached"])                    # attached again, in the next turn
+
+    def test_focus_in_redirected_frame_is_refused(self):
+        # The frame's src is an allowed site, but it redirected to a blocked one (a cross-site frame here).
+        tab, _ = self.open("focusframe.html")
+        time.sleep(1)
+        self.assertTrue(self.eval(tab, "f.focus(); document.activeElement === f"))
+        with self.assertRaises(abu_client.AbuError) as cm:
+            self.c.call("input.press", tab=tab, keys="a")
+        self.assertIn(cm.exception.code, ("unsupported_page", "blocked_site"))
+        self.assertEqual(cm.exception.applied, "no")
 
 
 if __name__ == "__main__":

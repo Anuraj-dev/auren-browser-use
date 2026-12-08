@@ -9,14 +9,25 @@ export interface Ref {
   loaderId: string;
   backendNodeId: number;
   role: string; // as the AX tree reports it: what an action re-checks
-  name: string;
+  name: string; // as the snapshot shows it: the accessible name, or a nameless clickable's text
   shown: string; // the role the snapshot shows (e.g. "clickable" for a generic with a click handler)
 }
 
+const MAX_REFS = 5000;
 const maps = new Map<number, { byKey: Map<string, Ref>; byRef: Map<string, Ref> }>();
 let counters: Promise<Record<string, number>> | null = null; // one object for every tab, loaded once
 
 const key = (frameId: string, loaderId: string, node: number) => `${frameId}|${loaderId}|${node}`;
+
+/** A nameless clickable's name: its text, joined and trimmed as the snapshot shows it (up to ~150 chars). */
+export function joinText(parts: string[]): string {
+  let out = "";
+  for (const p of parts) {
+    if (out.length > 150) break;
+    out += " " + p;
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
 
 export const lookup = (tab: number, ref: string): Ref | undefined => maps.get(tab)?.byRef.get(ref);
 
@@ -49,6 +60,7 @@ export async function minter(tab: number) {
       const r: Ref = { ref: `e${(c[tab] = (c[tab] ?? 0) + 1)}`, frameId, loaderId, backendNodeId, role, name, shown };
       m.byKey.set(k, r);
       m.byRef.set(r.ref, r);
+      if (m.byRef.size > MAX_REFS) drop(m.byRef.values().next().value!); // the oldest goes stale
       return r.ref;
     },
     save: () => chrome.storage.session.set({ refCounters: c }),

@@ -6,6 +6,7 @@ import { fail } from "./errors";
 import { cdp, generation, openDialog } from "./debugger";
 import { allows } from "./policy";
 import * as refs from "./refs";
+import { sessionOf } from "./tabs";
 
 export const DIALOG = Symbol("dialog");
 
@@ -61,15 +62,31 @@ export function frameAllowed(f: Frame, fs: Map<string, Frame>): boolean {
   return allows(f.url);
 }
 
-const worlds = new Map<string, number>();
+/** One isolated world per frame: the one made for its current document in the current attachment. */
+const worlds = new Map<string, { gen: number; loaderId: string; ctx: number }>();
 
 async function world(tab: number, frameId: string, loaderId: string, fresh = false): Promise<number> {
-  const k = `${tab}|${generation(tab)}|${frameId}|${loaderId}`;
-  if (fresh || !worlds.has(k)) {
-    const r = await send(tab, "Page.createIsolatedWorld", { frameId, worldName: "abu" });
-    worlds.set(k, r.executionContextId);
-  }
-  return worlds.get(k)!;
+  const k = `${tab}|${frameId}`;
+  const w = worlds.get(k);
+  if (!fresh && w && w.gen === generation(tab) && w.loaderId === loaderId) return w.ctx;
+  const r = await send(tab, "Page.createIsolatedWorld", { frameId, worldName: "abu" });
+  if (worlds.size > 500) worlds.clear();
+  worlds.set(k, { gen: generation(tab), loaderId, ctx: r.executionContextId });
+  return r.executionContextId;
+}
+
+/** Frees what page work left in the page (object handles); also forgets a closed tab's worlds. */
+export function release(tab: number) {
+  void cdp(tab, "Runtime.releaseObjectGroup", { objectGroup: "abu" }, 5_000).catch(() => {});
+}
+chrome.tabs.onRemoved.addListener((tab) => {
+  for (const k of worlds.keys()) if (k.startsWith(`${tab}|`)) worlds.delete(k);
+});
+
+/** The page itself may be acted on: http, https or about:blank, and allowed by the site lists. */
+export function checkPage(url: string) {
+  if (url !== "about:blank" && !/^https?:\/\//i.test(url)) fail("unsupported_page", "this page can't be acted on: only http, https and about:blank pages can");
+  if (!allows(url)) fail("blocked_site", "this site is blocked by the site lists");
 }
 
 /** Shared helpers for code run in the page's isolated world. */
@@ -168,8 +185,195 @@ export async function resolve(tab: number, ref: unknown, fs?: Map<string, Frame>
     return null;
   });
   const n = ax?.nodes?.find((x: any) => x.backendDOMNodeId === r.backendNodeId);
-  if (!n || (n.role?.value ?? "") !== r.role || String(n.name?.value ?? "") !== r.name) stale();
+  if (!n || (n.role?.value ?? "") !== r.role || (await shownName(tab, r, n)) !== r.name) stale();
   return { ...r, frame: f! };
+}
+
+/** The name a snapshot shows for a node: its accessible name, or for a nameless clickable its text. */
+export async function shownName(tab: number, r: { backendNodeId: number; shown: string }, node: any): Promise<string> {
+  const name = String(node.name?.value ?? "");
+  if (name || r.shown !== "clickable") return name;
+  const q = await send(tab, "Accessibility.queryAXTree", { backendNodeId: r.backendNodeId, role: "StaticText" }).catch((e) => {
+    if (e.code === "dialog_open") throw e;
+    return null;
+  });
+  return refs.joinText((q?.nodes ?? []).map((x: any) => String(x.name?.value ?? "")));
+}
+
+/**
+ * The gate every dispatch passes right before it goes out: the session still holds the tab, no dialog
+ * blocks it, the committed top document and the target's frame are ones the policy allows, and the target
+ * is still in the document its ref came from. Returns the frames it read.
+ */
+export async function gate(tab: number, session: string, t?: Target | null): Promise<Map<string, Frame>> {
+  if (sessionOf(tab) !== session) fail("not_held", "this session doesn't hold that tab any more");
+  if (openDialog(tab)) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
+  checkPage(await chrome.tabs.get(tab).then((x) => x.url ?? "", () => fail("no_tab", "there is no tab with that id (it was closed)")));
+  const fs = await frames(tab);
+  if (!frameAllowed(mainFrame(fs), fs)) fail("blocked_site", "this site is blocked by the site lists");
+  if (t?.ref) {
+    const f = fs.get(t.frameId);
+    if (!f || f.loaderId !== t.loaderId) stale();
+    if (!frameAllowed(f!, fs)) fail("blocked_site", "the element's frame is blocked by the site lists");
+  }
+  return fs;
+}
+
+/** A frame owner element's frame, which must be a same-process frame the policy allows (else refused). */
+export async function checkOwnedFrame(tab: number, fs: Map<string, Frame>, owner: { objectId?: string; backendNodeId?: number }): Promise<Frame> {
+  const n = (await send(tab, "DOM.describeNode", owner)).node;
+  const f = n.frameId ? fs.get(n.frameId) : undefined;
+  if (!f) fail("unsupported_page", "that is inside a cross-site frame, which abu can't check or act in");
+  if (!frameAllowed(f!, fs)) fail("blocked_site", "that frame is blocked by the site lists");
+  return f!;
+}
+
+/** For keys without a ref: the frame holding the focus (through shadow roots and frames) must be allowed. */
+export async function checkFocusedFrame(tab: number, fs: Map<string, Frame>) {
+  const r = await inFrame(tab, mainFrame(fs), `function() {
+    for (let doc = document; ;) {
+      let a = doc.activeElement;
+      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+      if (!a || (a.tagName !== 'IFRAME' && a.tagName !== 'FRAME')) return null;
+      let inner = null;
+      try { inner = a.contentDocument; } catch (e) {}
+      if (!inner) return a;
+      doc = inner;
+    }
+  }`, false);
+  // null: the focus is in the top document or a frame of the same origin (checked with it)
+  if (r?.objectId) await checkOwnedFrame(tab, fs, { objectId: r.objectId });
+}
+
+/** The frame a real pointer at a viewport point lands in; refused when it's cross-site or blocked. */
+export async function frameAt(tab: number, fs: Map<string, Frame>, x: number, y: number) {
+  const vp = (await send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
+  const hit = await send(tab, "DOM.getNodeForLocation", { x: Math.round(x + vp.pageX), y: Math.round(y + vp.pageY), includeUserAgentShadowDOM: false })
+    .catch((e) => (e.code === "dialog_open" ? Promise.reject(e) : fail("not_hit", "there's nothing at that point", "no")));
+  const f = fs.get(hit.frameId) ?? fail("unsupported_page", "that point is in a frame abu can't check or act in");
+  if (!frameAllowed(f, fs)) fail("blocked_site", "the frame at that point is blocked by the site lists");
+  const n = (await send(tab, "DOM.describeNode", { backendNodeId: hit.backendNodeId })).node;
+  if (n.nodeName === "IFRAME" || n.nodeName === "FRAME") await checkOwnedFrame(tab, fs, { backendNodeId: hit.backendNodeId });
+  return { frame: f, backendNodeId: hit.backendNodeId as number };
+}
+
+// Arms the guards in the page, in the same call that checks them: the target's name-bearing state (and the
+// guarded field's value) is fingerprinted, and every trusted event of \`types\` is stopped before the page
+// sees it when the fingerprint, URL, value or same-form fact no longer holds, or (mouse) when it lands
+// outside the target, or (keys, text) when \`focus\` is set and it isn't aimed inside the target.
+const ARM = String.raw`function(field, g) {
+  const el = this, SEP = String.fromCharCode(1);
+  const ATTRS = ['aria-label', 'aria-labelledby', 'title', 'alt', 'placeholder', 'type', 'role', 'value', 'name', 'hidden', 'aria-hidden', 'disabled'];
+  const labelled = n => [...(n.labels || [])].map(l => l.textContent).join(SEP) + SEP + (n.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => { const x = id && n.getRootNode().getElementById && n.getRootNode().getElementById(id); return x ? x.textContent : ''; }).join(SEP);
+  const editable = n => plain(n) || n.isContentEditable || n.tagName === 'SELECT';
+  const fp = (n, content) => [n.isConnected, ...ATTRS.map(a => n.getAttribute(a)), labelled(n),
+    content ? n.textContent + SEP + (n.tagName === 'INPUT' ? n.value : '') : ''].join(SEP);
+  const print = () => fp(el, !editable(el)) + (field && field !== el ? SEP + fp(field, false) : '');
+  const valueOk = () => {
+    if (!field || g.value == null || (g.typing && field === el)) return true;
+    const b = box(field), v = b ? read(b) : null;
+    return v !== null && (plain(b) ? v === g.value : canon(v) === canon(g.value));
+  };
+  const formOk = () => !g.sameForm || (!!formOf(el) && formOf(el) === formOf(field));
+  const urlOk = () => g.url == null || location.href === g.url; // (CDP drops null keys: == null)
+  if (!urlOk()) return {guard: 'url'};
+  if (!valueOk()) return {guard: 'value'};
+  if (!formOk()) return {guard: 'same_form'};
+  const f0 = print();
+  const holds = () => print() === f0 && urlOk() && valueOk() && formOk();
+  const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, holds};
+  const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
+  const on = e => {
+    // detail 0: a click the browser made itself (Enter submitting a form): the key that caused it was checked
+    if (!e.isTrusted || (e.type === 'click' && e.detail === 0)) return;
+    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); st.blocked++; };
+    if (!holds()) { st.changed = true; return stop(); }
+    const path = e.composedPath();
+    if (MOUSE.test(e.type)) {
+      if (!path.includes(el)) { st.stray++; return stop(); }
+      if (e.type === 'mousedown') st.down = true;
+      else if (e.type === 'mouseup') st.up = true;
+      else if (e.type === 'click' || e.type === 'auxclick') st.click = true;
+    } else {
+      const b = box(el);
+      if (g.focus && !path.includes(el) && !(b && path.includes(b))) { st.stray++; return stop(); }
+      st.keys++;
+    }
+  };
+  g.types.forEach(t => addEventListener(t, on, {capture: true, passive: false}));
+  const arms = globalThis.__abuArms || (globalThis.__abuArms = {});
+  const token = Math.random().toString(36).slice(2);
+  st.off = () => { g.types.forEach(t => removeEventListener(t, on, {capture: true})); delete arms[token]; };
+  setTimeout(st.off, 120000);
+  arms[token] = st;
+  return {token};
+}`;
+
+export interface Delivery { down: boolean; up: boolean; click: boolean; keys: number; blocked: number; changed: boolean; stray: number }
+
+export interface Armed {
+  /** What reached the target so far; null when its document is gone (it navigated). */
+  state(): Promise<Delivery | null>;
+  off(): Promise<void>;
+  /** Source for a page function that returns whether the guards still hold (for script actions). */
+  readonly holds: string;
+}
+
+/**
+ * Right before input: the gate, then the guards armed in the page (checked there, and re-checked on every
+ * event that reaches it), then the target's role and name re-read. Fails closed: nothing armed, nothing sent.
+ */
+export async function arm(tab: number, session: string, t: Target, expect: Expect | undefined, o: { types: string[]; focus?: boolean; typing?: boolean }): Promise<Armed> {
+  const fs = await gate(tab, session, t);
+  if (expect !== undefined && (typeof expect !== "object" || expect === null)) fail("bad_request", "expect must be an object");
+  if (expect?.url !== undefined && (await chrome.tabs.get(tab)).url !== expect.url) guard("url", "the tab's URL isn't the expected one");
+  let field: { objectId: string } | null = null;
+  if (expect?.field !== undefined) {
+    const f = await resolve(tab, expect.field, fs);
+    if (f.frameId !== t.frameId) fail("bad_request", "expect.field must be in the same frame as the element");
+    const ctx = await world(tab, t.frameId, t.loaderId);
+    field = (await send(tab, "DOM.resolveNode", { backendNodeId: f.backendNodeId, executionContextId: ctx, objectGroup: "abu" })).object;
+  }
+  const g = {
+    url: expect?.url !== undefined && !t.frame.parentId ? expect.url : null,
+    value: expect?.value ?? null, sameForm: Boolean(expect?.same_form), types: o.types, focus: Boolean(o.focus), typing: Boolean(o.typing),
+  };
+  const r = await callOn<{ guard?: string; token?: string }>(tab, t, ARM, [field, g]);
+  if (r.guard) guard(r.guard, "a guard in expect didn't hold");
+  const token = r.token!;
+  const armed: Armed = {
+    state: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}'];
+      return s ? {down: s.down, up: s.up, click: s.click, keys: s.keys, blocked: s.blocked, changed: s.changed, stray: s.stray} : null; }`).catch((e) => {
+      if (e.code === "dialog_open") throw e;
+      return null;
+    }),
+    off: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}']; if (s) s.off(); }`).then(() => {}, () => {}),
+    holds: `(() => { const s = (globalThis.__abuArms || {})['${token}']; return !!s && s.holds(); })()`,
+  };
+  if (t.ref) {
+    // re-read after arming: what the page shows from here on is held to this by the fingerprint
+    const ax = await send(tab, "Accessibility.getPartialAXTree", { backendNodeId: t.backendNodeId, fetchRelatives: false }).catch(() => null);
+    const n = ax?.nodes?.find((x: any) => x.backendDOMNodeId === t.backendNodeId);
+    const name = n ? await shownName(tab, t, n) : null;
+    if (!n || (n.role?.value ?? "") !== t.role || name !== t.name) {
+      await armed.off();
+      stale();
+    }
+    if (expect?.name !== undefined && name !== expect.name) {
+      await armed.off();
+      guard("name", "the element's name isn't the expected one", name);
+    }
+  }
+  return armed;
+}
+
+/** After input: the watch says the target changed under it, or the input went elsewhere. */
+export function delivered(d: Delivery | null, hadExpect: boolean) {
+  if (d?.changed) {
+    if (hadExpect) guard("changed", "the element or the guarded field changed right before the input; it was stopped", undefined, "unknown");
+    fail("stale_ref", "the element changed right before the input; it was stopped: take a new snapshot", "unknown");
+  }
 }
 
 /**
@@ -244,8 +448,8 @@ export async function formId(tab: number, t: Target): Promise<string | null> {
 
 export interface Expect { url?: string; name?: string; field?: string; value?: string; same_form?: boolean }
 
-const guard = (which: string, message: string, actual?: unknown): never =>
-  fail("expect_failed", message, "no", actual === undefined ? { guard: which } : { guard: which, actual, untrusted: true });
+const guard = (which: string, message: string, actual?: unknown, applied: "no" | "unknown" = "no"): never =>
+  fail("expect_failed", message, applied, actual === undefined ? { guard: which } : { guard: which, actual, untrusted: true });
 
 /** Checks `expect` right before input is sent (inside the tab's queue). */
 export async function checkExpect(tab: number, expect: Expect | undefined, target: Target | null, fs: Map<string, Frame>) {

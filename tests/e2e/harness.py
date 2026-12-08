@@ -125,4 +125,8 @@ class Browser:
                     os.killpg(p.pid, signal.SIGKILL)
         self.server.shutdown()
         self.server.server_close()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        for _ in range(5):                      # Chromium's last writes can race the first removal
+            shutil.rmtree(self.dir, ignore_errors=True)
+            if not self.dir.exists():
+                break
+            time.sleep(0.5)

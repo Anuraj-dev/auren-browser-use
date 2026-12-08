@@ -24,9 +24,10 @@ export function wire(e: unknown, acting: boolean): { code: string; message: stri
     if (e.data !== undefined) out.data = e.data;
     return out;
   }
-  const out: { code: string; message: string; applied?: Applied } = {
+  const out: { code: string; message: string; applied?: Applied; data?: unknown } = {
     code: "internal",
-    message: "internal error in the extension: " + String(e instanceof Error ? e.message : e).slice(0, 200),
+    message: "internal error in the extension",
+    data: { detail: String(e instanceof Error ? e.message : e).slice(0, 300), untrusted: true },
   };
   if (acting) out.applied = "unknown";
   return out;

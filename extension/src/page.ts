@@ -20,17 +20,15 @@ type P = Record<string, any>;
 export function withPage<T>(tab: number, session: string, work: () => Promise<T>, acts = false): Promise<T> {
   return inTab(tab, async () => {
     const t = await tabs.held(tab, session);
-    const url = t.url || t.pendingUrl || "";
-    if (url !== "about:blank" && !/^https?:\/\//i.test(url)) fail("unsupported_page", "this page can't be acted on: only http, https and about:blank pages can");
-    if (!allows(url)) fail("blocked_site", "this site is blocked by the site lists");
+    el.checkPage(t.url || t.pendingUrl || "");
     await debug.attach(tab, session);
     if (debug.openDialog(tab)) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
-    if (!acts) return work();
-    const stop = await el.live(tab);
+    const stop = acts ? await el.live(tab) : null;
     try {
       return await work();
     } finally {
-      await stop();
+      await stop?.();
+      el.release(tab);
     }
   });
 }
@@ -49,6 +47,7 @@ export function navigate(tab: number, session: string, p: P) {
   return acting(async (sent) => {
     const w = await watch(tab);
     let expectNav = true;
+    await el.gate(tab, session);
     if (action === "url") {
       sent();
       expectNav = Boolean((await el.send(tab, "Page.navigate", { url: p.url })).loaderId); // none: same-document
@@ -59,6 +58,7 @@ export function navigate(tab: number, session: string, p: P) {
       const h = await el.send(tab, "Page.getNavigationHistory");
       const entry = h.entries[h.currentIndex + (action === "back" ? -1 : 1)];
       if (!entry) w.stop(), fail("bad_request", `there's no page to go ${action} to`);
+      await el.gate(tab, session);
       sent();
       await el.send(tab, "Page.navigateToHistoryEntry", { entryId: entry.id });
     }
@@ -96,12 +96,27 @@ export async function screenshot(tab: number, session: string, p: P) {
   const format = p.format ?? "png";
   if (format !== "png" && format !== "jpeg") fail("bad_request", "format must be png or jpeg");
   const quality = Math.max(0, Math.min(100, Number(p.quality ?? 80)));
+  const doc = el.mainFrame(await el.gate(tab, session)).loaderId;
   const shot = await el.send(tab, "Page.captureScreenshot", format === "jpeg" ? { format, quality } : { format });
+  await sameDocument(tab, session, doc);
   const mime = `image/${format}`;
   const bitmap = await createImageBitmap(await (await fetch(`data:${mime};base64,${shot.data}`)).blob());
+  try {
+    return await draw(tab, session, p, shot.data, mime, bitmap, quality);
+  } finally {
+    bitmap.close();
+  }
+}
+
+/** The capture is of the page the gate allowed only if no other document came in meanwhile. */
+async function sameDocument(tab: number, session: string, doc: string) {
+  if (el.mainFrame(await el.gate(tab, session)).loaderId !== doc) fail("timeout", "the page navigated while abu was reading it: try again");
+}
+
+async function draw(tab: number, session: string, p: P, data: string, mime: string, bitmap: ImageBitmap, quality: number) {
   const scale = Math.min(1, 4096 / Math.max(bitmap.width, bitmap.height));
   const b = p.labels ? baseline(session, tab) : undefined;
-  if (scale === 1 && !p.labels) return { data: shot.data, mime, width: bitmap.width, height: bitmap.height };
+  if (scale === 1 && !p.labels) return { data, mime, width: bitmap.width, height: bitmap.height };
   const W = Math.round(bitmap.width * scale), H = Math.round(bitmap.height * scale);
   const canvas = new OffscreenCanvas(W, H);
   const g = canvas.getContext("2d")!;
@@ -135,9 +150,11 @@ export async function screenshot(tab: number, session: string, p: P) {
   return out;
 }
 
-export async function evaluate(tab: number, _session: string, p: P) {
+export async function evaluate(tab: number, session: string, p: P) {
   if (typeof p.expression !== "string") fail("bad_request", "page.eval needs an expression");
+  const doc = el.mainFrame(await el.gate(tab, session)).loaderId;
   const r = await el.send(tab, "Runtime.evaluate", { expression: p.expression, returnByValue: true, awaitPromise: true });
+  await sameDocument(tab, session, doc);
   if (r.exceptionDetails) {
     const detail = String(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text).slice(0, 500);
     fail("cdp_error", "the expression threw", undefined, { exception: detail, untrusted: true });
@@ -147,7 +164,8 @@ export async function evaluate(tab: number, _session: string, p: P) {
 
 /** Answers outside the queue (work queued behind the dialog is blocked until it's answered), then observes in it. */
 export async function answer(tab: number, session: string, p: P) {
-  await tabs.held(tab, session);
+  const t = await tabs.held(tab, session);
+  el.checkPage(t.url ?? ""); // a dialog of a page that may not be acted on isn't answered either
   const w = await watch(tab);
   try {
     await debug.answerDialog(tab, String(p.dialog), p.accept, p.text);

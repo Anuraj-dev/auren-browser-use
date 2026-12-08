@@ -63,7 +63,9 @@ async function domFacts(tab: number): Promise<Map<number, DomFact>> {
   return out;
 }
 
-interface Line { depth: number; s: string; ref?: string; role?: string; name?: string; textKey?: string; raw?: string }
+// A node line is built when the text is: `s` is what follows its name, and `mint` the ref it gets if shown.
+interface Mint { frame: Frame; back: number; role: string }
+interface Line { depth: number; s: string; shown?: string; label?: string; mint?: Mint; textKey?: string; raw?: string }
 
 export async function read(tab: number, opts: Options): Promise<Snapshot> {
   const fs = await frames(tab);
@@ -89,7 +91,7 @@ export async function read(tab: number, opts: Options): Promise<Snapshot> {
   let size = 0;
   const push = (l: Line) => {
     lines.push(l);
-    size += l.s.length + 2 * l.depth + 1;
+    size += l.s.length + (l.label?.length ?? 0) + 2 * l.depth + 20;
   };
 
   const walkFrame = (f: Frame, depth: number) => {
@@ -152,10 +154,7 @@ export async function read(tab: number, opts: Options): Promise<Snapshot> {
         return kids(depth, ctx, inside);
       }
       const label = name || (shown === "clickable" ? textOf(n) : "");
-      const ref = interactive && back ? m.ref(f.id, f.loaderId, back, role, name, shown) : undefined;
-      let s = `- ${shown}`;
-      if (label) s += " " + q(cut(flat(label), 150));
-      if (ref) s += ` [ref=${ref}]`;
+      let s = "";
       if (props.level) s += ` [level=${props.level}]`;
       if (props.checked === "true") s += " [checked]";
       else if (props.checked === "mixed") s += " [checked=mixed]";
@@ -170,7 +169,7 @@ export async function read(tab: number, opts: Options): Promise<Snapshot> {
           if (v) s += ": [password]";
         } else if (v !== undefined && v !== "") s += ": " + q(cut(String(v), 300));
       }
-      push({ depth, s, ref, role: shown, name: label });
+      push({ depth, s, shown, label, mint: interactive && back ? { frame: f, back, role } : undefined });
       if (!leaf) kids(depth + 1, label, inside || interactive);
     };
 
@@ -196,16 +195,32 @@ export async function read(tab: number, opts: Options): Promise<Snapshot> {
 
   if (trees.has(main.id)) walkFrame(main, 0);
 
+  // A nameless clickable is named by its text, read the way an action re-reads it (element.shownName).
+  for (const l of lines.filter((x) => x.shown === "clickable" && x.mint).slice(0, 300)) {
+    const r = await send(tab, "Accessibility.queryAXTree", { backendNodeId: l.mint!.back, role: "StaticText" }).catch((e) => {
+      if (e.code === "dialog_open") throw e;
+      return null;
+    });
+    if (r) l.label = refs.joinText(r.nodes.map((x: any) => String(x.name?.value ?? "")));
+  }
+  // Refs are minted only for what is shown.
   let text = "";
   const shownRefs: Snapshot["refs"] = {};
   for (const l of lines) {
-    const s = "  ".repeat(l.depth) + l.s;
+    let s = l.s;
+    let ref: string | undefined;
+    if (l.shown !== undefined) {
+      const name = l.label ?? "";
+      ref = l.mint ? m.ref(l.mint.frame.id, l.mint.frame.loaderId, l.mint.back, l.mint.role, name, l.shown) : undefined;
+      s = `- ${l.shown}${name ? " " + q(cut(flat(name), 150)) : ""}${ref ? ` [ref=${ref}]` : ""}${s}`;
+    }
+    s = "  ".repeat(l.depth) + s;
     if (text.length + s.length + 1 > opts.max_chars) {
       truncated = true;
       break;
     }
     text += (text ? "\n" : "") + s;
-    if (l.ref) shownRefs[l.ref] = { role: l.role!, name: l.name! };
+    if (ref) shownRefs[ref] = { role: l.shown!, name: l.label ?? "" };
   }
   await m.save();
   return { text, refs: shownRefs, truncated, doc: main.loaderId };

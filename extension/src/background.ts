@@ -17,9 +17,12 @@ const ACTING = new Set(["tabs.open", "tabs.close", "page.navigate", "files.set",
 type Params = Record<string, any>;
 type Handler = (p: Params, session: string) => Promise<unknown>;
 
-/** A page or input method: runs through the common path (page.withPage). */
+/** A page or input method: joins the session's turn on receipt, then runs through the common path (page.withPage). */
 const onPage = (f: (tab: number, session: string, p: Params) => Promise<unknown>, acts = false): Handler =>
-  (p, s) => page.withPage(p.tab, s, () => f(p.tab, s, p), acts);
+  (p, s) => {
+    debug.enterTurn(s, p.tab);
+    return page.withPage(p.tab, s, () => f(p.tab, s, p), acts);
+  };
 
 const handlers: Record<string, Handler> = {
   "identity.probe": async (p) => {
@@ -46,12 +49,13 @@ const handlers: Record<string, Handler> = {
   "turn.end": (_p, s) => debug.turnEnd(s),
   "tabs.list": () => tabs.list(),
   "tabs.open": (p, s) => tabs.open(s, p.url, p.active),
-  "tabs.claim": (p, s) => tabs.claim(s, p.tab),
-  "tabs.release": (p, s) => tabs.release(s, p.tab),
+  // ownership changes wait for the tab's running action, so it never runs under another session's hold
+  "tabs.claim": (p, s) => inTab(p.tab, () => tabs.claim(s, p.tab)),
+  "tabs.release": (p, s) => inTab(p.tab, () => tabs.release(s, p.tab)),
   "tabs.close": (p, s) => inTab(p.tab, () => tabs.close(s, p.tab)),
   "tabs.activate": (p, s) => tabs.activate(s, p.tab),
   "downloads.list": (p) => events.list(p.since),
-  "dialog.answer": (p, s) => page.answer(p.tab, s, p),
+  "dialog.answer": (p, s) => (debug.enterTurn(s, p.tab), page.answer(p.tab, s, p)),
   "page.navigate": onPage(page.navigate, true),
   "page.snapshot": onPage(page.snapshot),
   "page.inspect": onPage(page.inspect),
@@ -74,7 +78,10 @@ let retry: ReturnType<typeof setTimeout> | undefined;
 
 async function onMessage(msg: { id: number; method: string; params?: Params; session?: string }) {
   backoff = 1000;
-  const reply = (body: object) => port?.postMessage({ id: msg.id, ...body });
+  const origin = port; // a reply goes back on the connection the request came from, or nowhere
+  const reply = (body: object) => {
+    if (origin && port === origin) origin.postMessage({ id: msg.id, ...body });
+  };
   const acting = ACTING.has(msg.method) || msg.method.startsWith("input.");
   try {
     const handler = Object.hasOwn(handlers, msg.method) ? handlers[msg.method] : undefined;

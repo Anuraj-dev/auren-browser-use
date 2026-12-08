@@ -8,10 +8,10 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 |---|---|---|
 | M0 | Research, architecture, protocol (Codex xhigh on the design) | done |
 | M1 | `abu host`, socket broker, identity | done: 11 unit + 12 integration tests pass; Codex findings handled |
-| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built, e2e-tested; Codex review (with M3): 16 findings, fixes in progress |
-| M3 | Actions, snapshot and diff, read-back checks | built, verified (16 e2e pass); Codex findings being fixed by the implementer |
-| M4 | CLI and MCP | built and verified live; Codex review: 9 findings, fixes in progress (same agent) |
-| M5 | TUI setup and status | built (Sonnet): `abu setup`, `abu doctor`, TUI; 30 unit tests incl. render tests at 80x24/60x20/tiny; Codex review pending |
+| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | done: Codex findings (with M3) fixed, 22 e2e pass |
+| M3 | Actions, snapshot and diff, read-back checks | done: 16/16 Codex findings fixed (3 with a stated residual limit), race regression tests added |
+| M4 | CLI and MCP | done: 9/9 Codex findings fixed; 37 unit + 12 CLI/MCP + 12 host tests pass |
+| M5 | TUI setup and status | built (Sonnet): `abu setup`, `abu doctor`, TUI; render tests at 80x24/60x20/tiny; Codex review: 12 findings, fixes in progress |
 | M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
 | M7 | End-to-end tests in throwaway Chromium, final Codex security review | |
 
@@ -80,14 +80,22 @@ Deferred or skipped:
 - Refs surviving a real service-worker restart isn't tested (the harness can't restart the worker without reloading the extension).
 - The clickable pass finds `cursor: pointer` and `onclick` only; `addEventListener` handlers without a pointer cursor are missed.
 - No modal scoping in snapshots.
-- Isolated-world handles are never pruned (small).
+- Isolated-world handles are never pruned (small). Fixed in the M3 review round.
 
 ### M2+M3 review (high), 16 findings (11 P1)
-Sent to the implementer to fix, with regression tests: guards checked at dispatch; typing bound to the field; clickable refs keyed on the displayed name; password read-back classification at read time; ownership changes through the tab queue; turn.end registering work on receipt; frame-policy on the actual focused/hit frame; policy gate right before dispatch (incl. dialog.answer); replies bound to their port; transactional attach; attachment journal for restarts; dialog/chooser state cleared on detach; CDP deadlines; key/mouse release in finally; fixed error messages; handle/bitmap release and bounded refs map. Outcome logged when it reports.
+All fixed and verified by me (tsc, build, 22 e2e pass in throwaway Chromium). Items: guards checked at dispatch; typing bound to the field; clickable refs keyed on the displayed name; password read-back classification at read time; ownership changes through the tab queue; turn.end registering work on receipt; frame-policy on the actual focused/hit frame; policy gate right before dispatch (incl. dialog.answer); replies bound to their port; transactional attach; attachment journal for restarts; dialog/chooser state cleared on detach; CDP deadlines; key/mouse release in finally; fixed error messages; handle/bitmap release and bounded refs map.
+Residual limits, accepted:
+- #1: a navigation in the milliseconds between the last check and the first input event lands in a new document with no watch; CDP can't close that. Key presses and scrolls without a ref have no element to watch and are checked just before sending.
+- #11: the restart journal is not end-to-end tested (the harness can't restart the worker).
+- #16: CDP can't fetch part of the AX tree or DOM snapshot, so both are fetched whole; the walk is capped at max_chars and 5000 nodes, and each tab at 5000 refs.
+Found along the way and fixed: CDP drops `null` inside call arguments (an unset guard read as undefined); Enter in a form fires Chrome's own click on the submit button, which the watch was stopping.
+New behaviour: a DevTools command over 30 s detaches and fails with `timeout`.
 
 ### M4 review (high), 9 findings
-Sent to the M4 implementer: escape every page `<`; keep outcomes next to observations; deliver dialog/chooser events over MCP; `applied: unknown` on partial writes; wrap every browser result; strict JSON-RPC (no batches); liveness by connecting + peer pid; keep error data; `expect` over MCP. Outcome logged when it reports.
+Sent to the M4 implementer: escape every page `<`; keep outcomes next to observations; deliver dialog/chooser events over MCP; `applied: unknown` on partial writes; wrap every browser result; strict JSON-RPC (no batches); liveness by connecting + peer pid; keep error data; `expect` over MCP. All fixed and verified (cargo test: 37 + 12 + 12 pass).
+- #7: skipped the 300 ms connect deadline; a local Unix connect doesn't block unless the accept backlog is full, and std has no connect timeout.
+- Behaviour changes: `"id": null` now gets -32600 instead of being dropped; a `null` tool argument counts as absent.
 
 ## Next step
 
-Verify both fix rounds (cargo test, e2e), log outcomes, Codex review of M5, then M7 (e2e completeness + final security review).
+Fix the M5 Codex findings, then M7 (e2e completeness + final xhigh security review), then HANDOFF.md.

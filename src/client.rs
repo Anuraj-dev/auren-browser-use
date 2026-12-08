@@ -4,10 +4,15 @@ use crate::{identity::socket_dir, proto};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Events kept for a front end that hasn't asked yet; the oldest go first.
+const MAX_EVENTS: usize = 256;
 
 /// An expect_download click can take ~75 s.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -31,13 +36,29 @@ pub struct CallError {
     pub code: String,
     pub message: String,
     pub applied: Option<String>,
-    #[allow(dead_code)] // carried for front ends that show it
+    /// Page-derived details; front ends must treat them as untrusted.
     pub data: Option<Value>,
 }
 
 impl CallError {
     pub fn new(code: &str, message: impl Into<String>) -> CallError {
         CallError { code: code.into(), message: message.into(), applied: None, data: None }
+    }
+}
+
+impl CallError {
+    /// A request that may have acted: never replay it.
+    fn unknown(code: &str, message: impl Into<String>) -> CallError {
+        CallError { applied: Some("unknown".into()), ..CallError::new(code, message) }
+    }
+
+    /// The message, then the details (if any) on the next line.
+    pub fn with_data(&self) -> String {
+        match &self.data {
+            Some(d) => format!("{self}
+  data: {d}"),
+            None => self.to_string(),
+        }
     }
 }
 
@@ -55,16 +76,31 @@ fn alive(pid: i32) -> bool {
     pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-/// Every live host: a sidecar whose socket exists and whose process is alive.
+/// Connects to the socket and checks that the process on the other end is the one the sidecar names
+/// (a reused pid, or a stale socket nobody listens on, fails this).
+fn answers(socket: &Path, pid: i32) -> bool {
+    let Ok(s) = UnixStream::connect(socket) else { return false };
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    rc == 0 && cred.pid == pid
+}
+
+/// Every live host: a sidecar whose socket accepts a connection from the process the sidecar names.
 pub fn connections() -> Vec<Host> {
-    let Ok(rd) = std::fs::read_dir(socket_dir()) else { return vec![] };
+    connections_in(&socket_dir())
+}
+
+fn connections_in(dir: &Path) -> Vec<Host> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut sides: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     sides.sort();
     let mut out = vec![];
     for side in sides {
         let Some(d) = std::fs::read(&side).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
         let socket = side.with_extension("sock");
-        if !socket.exists() || !alive(d["pid"].as_i64().unwrap_or(0) as i32) {
+        let pid = d["pid"].as_i64().unwrap_or(0) as i32;
+        if !alive(pid) || !answers(&socket, pid) {
             continue;
         }
         let s = |k: &str| d[k].as_str().unwrap_or("").to_owned();
@@ -151,19 +187,21 @@ impl Conn {
         Ok(c)
     }
 
-    /// Sends one request and waits for its reply. A write failure is `applied: "no"`.
+    /// Sends one request and waits for its reply. `applied` is "no" only when nothing was written.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
         self.next += 1;
         let id = self.next;
-        if let Err(e) = proto::write_line(&mut self.w, &json!({"id": id, "method": method, "params": params})) {
-            let mut err = CallError::new("not_connected", format!("the host went away: {e}"));
-            err.applied = Some("no".into());
-            return Err(err);
+        let mut line = serde_json::to_vec(&json!({"id": id, "method": method, "params": params})).unwrap_or_default();
+        line.push(b'\n');
+        if let Err((sent, e)) = write_all_counting(&mut self.w, &line) {
+            let msg = format!("the host went away: {e}");
+            // Only a request of which nothing was written is certainly not acted on.
+            return Err(if sent == 0 { CallError { applied: Some("no".into()), ..CallError::new("not_connected", msg) } } else { CallError::unknown("not_connected", msg) });
         }
         loop {
-            let msg = self.read()?.ok_or_else(|| CallError::new("not_connected", "the host went away"))?;
+            let msg = self.read()?.ok_or_else(|| CallError::unknown("not_connected", "the host went away"))?;
             if msg.get("event").is_some() {
-                self.events.push_back(msg);
+                self.push_event(msg);
             } else if msg["id"].as_u64() == Some(id) {
                 if let Some(e) = msg.get("error") {
                     return Err(CallError {
@@ -188,7 +226,7 @@ impl Conn {
             match self.read() {
                 Ok(Some(m)) if m.get("event").is_some() => break Ok(Some(m)),
                 Ok(Some(_)) => {}
-                Ok(None) => break Err(CallError::new("not_connected", "the host went away")),
+                Ok(None) => break Err(CallError::unknown("not_connected", "the host went away")),
                 Err(e) if e.code == "timeout" => break Ok(None),
                 Err(e) => break Err(e),
             }
@@ -197,16 +235,54 @@ impl Conn {
         got
     }
 
+    fn push_event(&mut self, e: Value) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(e);
+    }
+
+    /// Every event that is pending, without waiting for more.
+    pub fn drain_events(&mut self) -> Vec<Value> {
+        self.w.set_nonblocking(true).ok();
+        // Read only whole lines already buffered, so a half-arrived line is never cut.
+        loop {
+            if self.r.buffer().contains(&b'\n') {
+                match self.read() {
+                    Ok(Some(m)) if m.get("event").is_some() => self.push_event(m),
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            } else if !self.r.buffer().is_empty() || self.r.fill_buf().map_or(true, <[u8]>::is_empty) {
+                break;
+            }
+        }
+        self.w.set_nonblocking(false).ok();
+        self.events.drain(..).collect()
+    }
+
     fn read(&mut self) -> Result<Option<Value>, CallError> {
         proto::read_line(&mut self.r, proto::MAX_MESSAGE).map_err(|e| match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                let mut err = CallError::new("timeout", "the host didn't answer in time");
-                err.applied = Some("unknown".into());
-                err
+                CallError::unknown("timeout", "the host didn't answer in time")
             }
-            _ => CallError::new("not_connected", format!("the host went away: {e}")),
+            _ => CallError::unknown("not_connected", format!("the host went away: {e}")),
         })
     }
+}
+
+/// `write_all` that says how many bytes went out before a failure.
+fn write_all_counting(w: &mut impl Write, mut buf: &[u8]) -> Result<(), (usize, io::Error)> {
+    let total = buf.len();
+    while !buf.is_empty() {
+        match w.write(buf) {
+            Ok(0) => return Err((total - buf.len(), io::ErrorKind::WriteZero.into())),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err((total - buf.len(), e)),
+        }
+    }
+    w.flush().map_err(|e| (total, e))
 }
 
 #[cfg(test)]
@@ -259,5 +335,55 @@ mod tests {
         assert_eq!(Target::parse("chrome@2.default", &h).key.as_deref(), Some("chrome@2.default"));
         assert_eq!(Target::parse("brave:Work", &h), t(Some("brave"), Some("Work")));
         assert_eq!(Target::parse("brave", &h), t(Some("brave"), None));
+    }
+
+    #[test]
+    fn write_failures_say_how_much_went_out() {
+        struct Flaky(usize);
+        impl Write for Flaky {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                let n = self.0.min(b.len()).min(3);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(write_all_counting(&mut Flaky(0), b"abcdef").unwrap_err().0, 0);
+        assert_eq!(write_all_counting(&mut Flaky(4), b"abcdef").unwrap_err().0, 4);
+        assert!(write_all_counting(&mut Flaky(9), b"abcdef").is_ok());
+    }
+
+    #[test]
+    fn liveness_needs_the_right_process_on_the_socket() {
+        let dir = std::env::temp_dir().join(format!("abu-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut listeners = vec![];
+        for (name, pid) in [("good", std::process::id() as i64), ("reused", 1), ("dead", 999_999_999), ("nosock", std::process::id() as i64)] {
+            if name != "nosock" {
+                listeners.push(std::os::unix::net::UnixListener::bind(dir.join(format!("{name}.sock"))).unwrap());
+            }
+            std::fs::write(dir.join(format!("{name}.json")), json!({"key": name, "pid": pid}).to_string()).unwrap();
+        }
+        let keys: Vec<String> = connections_in(&dir).into_iter().map(|h| h.key).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(keys, ["good"]);
+    }
+
+    #[test]
+    fn event_queue_is_bounded() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut c = Conn { r: BufReader::new(a.try_clone().unwrap()), w: a, next: 0, events: VecDeque::new() };
+        for i in 0..MAX_EVENTS + 10 {
+            c.push_event(json!({"event": "x", "seq": i}));
+        }
+        let ev = c.drain_events();
+        assert_eq!(ev.len(), MAX_EVENTS);
+        assert_eq!(ev[0]["seq"], 10);
     }
 }

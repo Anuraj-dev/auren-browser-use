@@ -305,10 +305,24 @@ pub fn render(method: &str, result: &Value) -> String {
             return if result["truncated"] == true { format!("{s}\n[truncated]") } else { s.to_owned() };
         }
     }
-    match result["observation"]["text"].as_str() {
-        Some(t) if !t.is_empty() => t.to_owned(),
-        _ => serde_json::to_string_pretty(result).unwrap_or_default(),
+    let Some(obs) = result.get("observation").filter(|o| o.is_object()) else {
+        return serde_json::to_string_pretty(result).unwrap_or_default();
+    };
+    // What the action did, then what the page did: the outcome fields are never hidden by the observation.
+    let mut lines: Vec<String> = result
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !matches!(k.as_str(), "observation" | "untrusted"))
+        .map(|(k, v)| format!("{k}: {}", v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
+        .collect();
+    if let Some(kind) = obs["kind"].as_str() {
+        lines.push(format!("observation: {kind}, revision {}, settled {}", obs["revision"], obs["settled"]));
     }
+    if let Some(t) = obs["text"].as_str().filter(|t| !t.is_empty()) {
+        lines.push(t.to_owned());
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -325,7 +339,8 @@ mod tests {
 
     #[test]
     fn observation_text_wins() {
-        assert_eq!(render("input.click", &json!({"observation": {"text": "@@ x"}})), "@@ x");
+        let r = json!({"check": "differs", "value": "old", "delivered": false, "observation": {"kind": "diff", "revision": 3, "settled": true, "text": "@@ x"}});
+        assert_eq!(render("input.type", &r), "check: differs\ndelivered: false\nvalue: old\nobservation: diff, revision 3, settled true\n@@ x");
     }
 }
 

@@ -52,7 +52,7 @@ fn main() {
     let result = match (command, opts) {
         (Some(Command::Host), _) => host::run().map_err(|e| e.to_string()),
         (Some(Command::Mcp), Some(o)) => mcp::run(&o),
-        (Some(Command::Client(cmd)), Some(o)) => cli::run(cmd, &o).map_err(|e| e.to_string()),
+        (Some(Command::Client(cmd)), Some(o)) => cli::run(cmd, &o).map_err(|e| e.with_data()),
         (Some(Command::Setup { browser, force }), _) => cli::setup(browser.as_deref(), force),
         (Some(Command::Doctor), _) => std::process::exit(if cli::doctor() { 0 } else { 1 }),
         (None, _) if std::io::stdout().is_terminal() => tui::run().map_err(|e| e.to_string()),

@@ -442,33 +442,42 @@ fn events_go_to_their_session_with_increasing_seq() {
 }
 
 #[test]
-fn site_lists_refuse_before_the_extension_sees_anything() {
+fn host_only_methods_and_policy() {
     let sb = Sandbox::new();
-    sb.write_config("block = [\"bank.com\"]\n");
+    sb.write_config("block = [\"bank.com\"]\nupload_dirs = []\n");
     let (mut ext, policy) = Ext::start(&sb);
     assert_eq!(policy["block"], json!(["bank.com"]));
     let mut c = Client::open(&sb, "s1");
 
-    for (i, (method, params)) in [
-        ("tabs.open", json!({"url": "https://login.bank.com/"})),
-        ("tabs.open", json!({"url": "file:///etc/passwd"})),
-        ("page.navigate", json!({"tab": 1, "url": "https://bank.com/x"})),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = c.call(json!({"id": i, "method": method, "params": params}));
-        assert_eq!(code(&r), "blocked_site", "{method} {params}");
-        assert_eq!(r["error"]["applied"], "no");
-        assert_eq!(r["id"], i);
+    // Clients can't reach the host-only methods (a client must not replace the enforced policy).
+    for (i, method) in ["policy.set", "identity.probe", "ping"].into_iter().enumerate() {
+        let r = c.call(json!({"id": i, "method": method, "params": {"allow": []}}));
+        assert_eq!(code(&r), "unknown_method", "{method}");
     }
+    // Uploads are off without upload_dirs; refused by the host with applied "no".
+    let r = c.call(json!({"id": "u", "method": "files.set", "params": {"tab": 1, "ref": "e1", "paths": ["/etc/hostname"]}}));
+    assert_eq!(code(&r), "upload_denied");
+    assert_eq!(r["error"]["applied"], "no");
     ext.expect_quiet();
 
-    // An allowed site goes through, and it is the first thing the extension sees.
-    c.send(&json!({"id": "ok", "method": "tabs.open", "params": {"url": "https://example.com/"}}));
+    // Site lists are the extension's to enforce (with the browser's own URL parser): forwarded as is.
+    c.send(&json!({"id": "ok", "method": "tabs.open", "params": {"url": "https://login.bank.com/"}}));
     let req = ext.recv();
     assert_eq!(req["method"], "tabs.open");
-    assert_eq!(req["params"]["url"], "https://example.com/");
+
+    // A page event without a session is dropped, not broadcast.
+    ext.send(&json!({"event": "page.loaded", "params": {"tab": 1}}));
+    c.expect_quiet();
+}
+
+#[test]
+fn acting_errors_before_hello_say_applied_no() {
+    let sb = Sandbox::new();
+    let (_ext, _) = Ext::start(&sb);
+    let mut c = Client::connect(&sb);
+    let r = c.call(json!({"id": 1, "method": "tabs.open", "params": {"url": "https://example.com/"}}));
+    assert_eq!(code(&r), "no_hello");
+    assert_eq!(r["error"]["applied"], "no");
 }
 
 #[test]
@@ -518,7 +527,10 @@ fn second_host_for_the_same_profile_is_refused() {
     let (mut first, _) = Ext::start(&sb);
 
     let mut second = Ext::spawn(&sb);
-    second.answer_probe(&sb); // the lock comes after identity
+    second.answer_probe(&sb); // the lock comes after identity and policy
+    let policy = second.recv();
+    assert_eq!(policy["method"], "policy.set");
+    second.reply(&policy, json!({}));
     let t = Instant::now();
     let (exit, err) = second.wait_exit();
     assert!(t.elapsed() < Duration::from_secs(6), "gave up too late");

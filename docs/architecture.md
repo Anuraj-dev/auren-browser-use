@@ -189,8 +189,9 @@ running as the user. Concretely:
   and other extensions can't message it.
 - **Site lists** in `config.toml`. A pattern is a host (`example.com` matches it and its subdomains); `block`
   always wins; a non-empty `allow` means only those. Only `http`, `https` and `about:blank` pages can be
-  acted on. Checked by the host for URLs it is asked to open, and by the extension before every page action
-  against the tab's URL and the URL of the frame acted in (the target's frame, or for a key press the focused
+  acted on. Enforced in one place, the extension, with the browser's own URL parser (so `%62ank.com`,
+  `bank。com` or `bank.com\@evil.com` mean what Chrome thinks they mean): for URLs it is asked to open, and
+  before every page action against the tab's URL and the URL of the frame acted in (the target's frame, or for a key press the focused
 frame). Snapshots replace a blocked frame's contents with `iframe "<origin>" [blocked]`. A page that navigates itself to a blocked site
   (a redirect, a link) can't be acted on there. This is not network containment: nothing stops a page loading
   what it loads.

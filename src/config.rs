@@ -42,9 +42,12 @@ pub fn load() -> Result<Config, String> {
     let mut c: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
     for list in [&mut c.allow, &mut c.block] {
         for h in list.iter_mut() {
-            *h = h.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+            *h = h.trim().trim_start_matches("*.").trim_end_matches('.').to_lowercase();
+            // A bad pattern must not quietly widen what's allowed (an empty allow list allows everything).
+            if h.is_empty() || h.contains(|ch: char| ch.is_whitespace() || "/:@\\?#%*".contains(ch)) {
+                return Err(format!("{}: {h:?} isn't a host name (site lists take hosts like example.com)", p.display()));
+            }
         }
-        list.retain(|h| !h.is_empty());
     }
     c.upload_dirs = c
         .upload_dirs
@@ -59,54 +62,29 @@ pub fn load() -> Result<Config, String> {
     Ok(c)
 }
 
-/// Whether a URL may be opened or acted on.
-pub fn allows(c: &Config, url: &str) -> bool {
-    if url == "about:blank" {
-        return true;
-    }
-    let Some(host) = http_host(url) else { return false };
-    let covers = |pat: &String| host == *pat || host.ends_with(&format!(".{pat}"));
-    !c.block.iter().any(covers) && (c.allow.is_empty() || c.allow.iter().any(covers))
-}
-
-/// The lowercase host of an http(s) URL.
-fn http_host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host = if host_port.starts_with('[') {
-        host_port.split(']').next()?.trim_start_matches('[')
-    } else {
-        host_port.split(':').next()?
-    };
-    (!host.is_empty()).then(|| host.trim_end_matches('.').to_ascii_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn site_lists() {
-        let c = Config { block: vec!["bank.com".into()], ..Config::default() };
-        assert!(allows(&c, "https://example.com/x"));
-        assert!(allows(&c, "about:blank"));
-        assert!(!allows(&c, "https://bank.com/"));
-        assert!(!allows(&c, "https://login.BANK.com./"));
-        assert!(allows(&c, "https://notbank.com/"));
-        assert!(!allows(&c, "https://user:pw@bank.com:8443/"));
-        assert!(!allows(&c, "file:///etc/passwd"));
-        assert!(!allows(&c, "javascript:alert(1)"));
-        let only = Config { allow: vec!["discord.com".into()], ..Config::default() };
-        assert!(allows(&only, "https://discord.com/channels/1"));
-        assert!(!allows(&only, "https://evil.com/?discord.com"));
-        assert!(!allows(&only, "https://discord.com.evil.com/"));
-    }
 
     #[test]
     fn bad_config_is_an_error() {
         assert!(toml::from_str::<Config>("blok = [\"x\"]").is_err());
         let c: Config = toml::from_str("block = [\"a.com\"]").unwrap();
         assert_eq!(c.idle_detach, 30);
+    }
+
+    #[test]
+    fn bad_patterns_are_errors() {
+        let dir = std::env::temp_dir().join(format!("abu-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("abu")).unwrap();
+        // SAFETY: tests in this module don't read the environment concurrently with this one.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        for bad in ["allow = [\"\"]", "block = [\"https://bank.com\"]", "block = [\"bank.com/x\"]"] {
+            std::fs::write(dir.join("abu/config.toml"), bad).unwrap();
+            assert!(load().is_err(), "{bad}");
+        }
+        std::fs::write(dir.join("abu/config.toml"), "block = [\"*.Bank.com.\"]").unwrap();
+        assert_eq!(load().unwrap().block, vec!["bank.com"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

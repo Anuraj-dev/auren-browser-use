@@ -11,9 +11,15 @@ pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// One native messaging frame, or None at a clean end of stream.
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
-    match r.read_exact(&mut len) {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        other => other?,
+    let mut got = 0;
+    while got < 4 {
+        match r.read(&mut len[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame header")),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
     let n = u32::from_ne_bytes(len) as usize;
     if n > MAX_MESSAGE {
@@ -72,6 +78,12 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap(), Some(json!({"a": 1})));
         assert_eq!(read_frame(&mut r).unwrap(), Some(json!("é")));
         assert_eq!(read_frame(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn truncated_header_is_an_error() {
+        assert!(read_frame(&mut &[1u8, 0][..]).is_err());
+        assert_eq!(read_frame(&mut &[][..]).unwrap(), None);
     }
 
     #[test]

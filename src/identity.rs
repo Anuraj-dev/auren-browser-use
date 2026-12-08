@@ -67,6 +67,10 @@ fn config_home() -> PathBuf {
 
 /// The folder a browser keeps its profiles in when started without `--user-data-dir`.
 pub fn default_user_data_dir(kind: &Kind) -> PathBuf {
+    // Chrome-family browsers read CHROME_CONFIG_HOME in place of XDG_CONFIG_HOME (Linux).
+    if let Some(v) = std::env::var_os("CHROME_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()) {
+        return PathBuf::from(v).join(kind.linux_dir);
+    }
     if cfg!(target_os = "macos") {
         home().join("Library/Application Support").join(kind.mac_dir)
     } else {
@@ -97,7 +101,10 @@ pub fn browser_above(pid: u32) -> Result<Browser, String> {
         let Ok(exe) = fs::read_link(format!("/proc/{cur}/exe")) else { continue };
         let Some(kind) = kind_of_exe(&exe) else { continue };
         let args = fs::read(format!("/proc/{cur}/cmdline")).unwrap_or_default();
-        let given = user_data_dir_flag(&String::from_utf8_lossy(&args));
+        // A relative flag is relative to the browser's working folder, not ours.
+        let cwd = fs::read_link(format!("/proc/{cur}/cwd")).unwrap_or_else(|_| PathBuf::from("/"));
+        let given = user_data_dir_flag(&String::from_utf8_lossy(&args), &cwd)
+            .or_else(|| std::env::var("CHROME_USER_DATA_DIR").ok().filter(|v| !v.is_empty())); // we have its env
         return Ok(browser_with(kind, given.as_deref(), cur));
     }
     Err("this host wasn't started by a Chromium browser abu knows".into())
@@ -111,11 +118,19 @@ pub fn browser_above(_pid: u32) -> Result<Browser, String> {
 /// The `--user-data-dir` value from a process's cmdline. Chrome rewrites its process title, so the cmdline
 /// is often one space-joined string instead of NUL-separated arguments: then the value runs to the next
 /// ` --` flag, shortened at spaces until it names an existing folder (a path may contain spaces).
-pub fn user_data_dir_flag(cmdline: &str) -> Option<String> {
+pub fn user_data_dir_flag(cmdline: &str, cwd: &Path) -> Option<String> {
     const FLAG: &str = "--user-data-dir=";
+    let abs = |v: &str| -> String {
+        let p = match v.strip_prefix("~/") {
+            Some(rest) => home().join(rest),
+            None => cwd.join(v),
+        };
+        p.to_string_lossy().into_owned()
+    };
+    let is_dir = |v: &str| Path::new(&abs(v)).is_dir();
     if let Some(v) = cmdline.split('\0').find_map(|a| a.strip_prefix(FLAG)) {
-        if !v.contains(' ') || Path::new(v).is_dir() {
-            return Some(v.to_owned());
+        if !v.contains(' ') || is_dir(v) {
+            return Some(abs(v));
         }
     }
     let start = cmdline.find(FLAG)? + FLAG.len();
@@ -125,8 +140,8 @@ pub fn user_data_dir_flag(cmdline: &str) -> Option<String> {
         v = &v[..i];
     }
     loop {
-        if Path::new(v).is_dir() || !v.contains(' ') {
-            return Some(v.to_owned());
+        if is_dir(v) || !v.contains(' ') {
+            return Some(abs(v));
         }
         v = &v[..v.rfind(' ').unwrap()];
     }
@@ -140,7 +155,7 @@ pub fn browser_with(kind: &'static Kind, given: Option<&str>, pid: u32) -> Brows
             let p = if let Some(rest) = g.strip_prefix("~/") { home().join(rest) } else { PathBuf::from(g) };
             fs::canonicalize(&p).unwrap_or(p)
         }
-        _ => default.clone(),
+        _ => fs::canonicalize(&default).unwrap_or_else(|_| default.clone()),
     };
     let default_dir = fs::canonicalize(&default).unwrap_or(default) == udd;
     Browser { kind, user_data_dir: udd, default_dir, pid }
@@ -339,13 +354,14 @@ mod tests {
     fn user_data_dir_from_cmdlines() {
         let spaced = tmp("my profiles");
         let sp = spaced.to_str().unwrap();
-        let f = |c: &str| user_data_dir_flag(c);
+        let f = |c: &str| user_data_dir_flag(c, Path::new("/"));
         assert_eq!(f("/usr/lib/chromium/chromium\0--user-data-dir=/a/b\0--x\0"), Some("/a/b".into()));
         assert_eq!(f("/usr/lib/chromium/chromium --headless=new --user-data-dir=/a/b --no-first-run about:blank\0"),
                    Some("/a/b".into()));
         assert_eq!(f(&format!("chromium --user-data-dir={sp} about:blank\0")), Some(sp.into()));
         assert_eq!(f(&format!("chromium\0--user-data-dir={sp}\0")), Some(sp.into()));
         assert_eq!(f("chromium --profile-directory=Default\0"), None);
+        assert_eq!(user_data_dir_flag("chromium\0--user-data-dir=rel/udd\0", Path::new("/work")), Some("/work/rel/udd".into()));
     }
 
     #[test]

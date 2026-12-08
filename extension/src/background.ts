@@ -31,6 +31,7 @@ const handlers: Record<string, Handler> = {
     return {};
   },
   ping: async () => ({}),
+  "_cdp": async (p, s) => { await debug.attach(p.tab, s); return debug.cdp(p.tab, p.cmd, p.params ?? {}); },
   status: async () => ({
     extension: chrome.runtime.getManifest().version,
     file_access: await chrome.extension.isAllowedFileSchemeAccess(),

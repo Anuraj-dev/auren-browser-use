@@ -1,0 +1,6 @@
+<!doctype html><title>Outer</title><h1>Outer</h1><p>Hello <b>world</b></p>
+<a href="/blank.html">Go</a> <div style="cursor:pointer" onclick="1">Clicky <span>thing</span></div>
+<input type=password aria-label="Pw" value="secret"><select aria-label="Pick"><option>One</option><option selected>Two</option></select>
+<iframe id=same src="_x_inner.html"></iframe>
+<iframe id=cross></iframe>
+<script>document.getElementById('cross').src = location.href.replace('127.0.0.1','localhost').replace('_x_outer','_x_inner');</script>

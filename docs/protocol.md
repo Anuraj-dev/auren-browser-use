@@ -6,8 +6,9 @@ messaging. Both carry the same JSON objects; the host relays them, adds the call
 ## Transport
 
 **Socket** (`$XDG_RUNTIME_DIR/abu/<key>.sock`, mode 0600, same uid only): newline-delimited JSON, one UTF-8
-object per line. Requests must fit Chrome's 1 MiB limit once the host has wrapped them for the extension
-(else `too_large`), responses and events up to 64 MiB (screenshots). Up to 32 requests in
+object per line. A request line may be at most 1 MiB (a longer one gets `too_large` and the connection is
+closed), and it must still fit Chrome's 1 MiB limit once the host has wrapped it for the extension (else
+`too_large`, connection kept). `hello` must come within 10 s of connecting. Responses and events up to 64 MiB (screenshots). Up to 32 requests in
 flight per connection; responses come back in any order, matched by `id`. Events arrive on the same
 connection between responses.
 
@@ -211,7 +212,10 @@ the tab; download events to every connection. All carry `untrusted: true` where 
 ## Host ↔ extension
 
 The host forwards requests as `{id, method, params, session}` with its own numeric ids, and the extension
-answers `{id, result | error}` or sends `{event, params}` (the host adds `seq`). Methods only on this hop:
+answers `{id, result | error}` or sends `{event, params, session?}`. The host adds `seq`, strips `session` and
+delivers the event to that session's connections; an event without `session` is delivered to everyone only
+if it is a `download.*` event, and dropped otherwise. Methods only on this hop (a client sending one gets
+`unknown_method`):
 
 - `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local`.
 - `policy.set {allow, block, upload_dirs, idle_detach}` → `{}`: sent after identity, before any client

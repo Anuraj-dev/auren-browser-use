@@ -1,0 +1,116 @@
+/**
+ * The service worker: connects to `abu host` and answers its requests (docs/protocol.md).
+ */
+import { AbuError, fail, wire } from "./errors";
+import { setSender } from "./link";
+import { getPolicy, setPolicy, type Policy } from "./policy";
+import * as debug from "./debugger";
+import * as events from "./events";
+import * as tabs from "./tabs";
+import { inTab } from "./queue";
+
+const HOST = "dev.auren.abu";
+const ACTING = new Set(["tabs.open", "tabs.close", "page.navigate", "files.set", "dialog.answer"]);
+
+type Params = Record<string, any>;
+type Handler = (p: Params, session: string) => Promise<unknown>;
+
+const handlers: Record<string, Handler> = {
+  "identity.probe": async (p) => {
+    await chrome.storage.local.set({ abuProbe: String(p.nonce) });
+    const who = await chrome.identity?.getProfileUserInfo({ accountStatus: "ANY" as chrome.identity.AccountStatus }).catch(() => null);
+    return { version: chrome.runtime.getManifest().version, email: who?.email ?? "" };
+  },
+  "policy.set": async (p) => {
+    setPolicy({
+      allow: (p.allow ?? []).map(String),
+      block: (p.block ?? []).map(String),
+      upload_dirs: (p.upload_dirs ?? []).map(String),
+      idle_detach: Number(p.idle_detach) || 30,
+    } satisfies Policy);
+    return {};
+  },
+  ping: async () => ({}),
+  status: async () => ({
+    extension: chrome.runtime.getManifest().version,
+    file_access: await chrome.extension.isAllowedFileSchemeAccess(),
+    attached: debug.attachedTabs(),
+    sessions: tabs.allHolds(),
+  }),
+  "turn.end": (_p, s) => debug.turnEnd(s),
+  "tabs.list": () => tabs.list(),
+  "tabs.open": (p, s) => tabs.open(s, p.url, p.active),
+  "tabs.claim": (p, s) => tabs.claim(s, p.tab),
+  "tabs.release": (p, s) => tabs.release(s, p.tab),
+  "tabs.close": (p, s) => inTab(p.tab, () => tabs.close(s, p.tab)),
+  "tabs.activate": (p, s) => tabs.activate(s, p.tab),
+  "downloads.list": (p) => events.list(p.since),
+  "dialog.answer": (p, s) =>
+    inTab(p.tab, async () => {
+      await tabs.held(p.tab, s);
+      await debug.answerDialog(p.tab, String(p.dialog), p.accept, p.text);
+      return {};
+    }),
+};
+
+const HOST_ONLY = new Set(["identity.probe", "policy.set", "ping"]);
+
+let port: chrome.runtime.Port | null = null;
+let backoff = 1000;
+let retry: ReturnType<typeof setTimeout> | undefined;
+
+async function onMessage(msg: { id: number; method: string; params?: Params; session?: string }) {
+  backoff = 1000;
+  const reply = (body: object) => port?.postMessage({ id: msg.id, ...body });
+  const acting = ACTING.has(msg.method) || msg.method.startsWith("input.");
+  try {
+    const handler = Object.hasOwn(handlers, msg.method) ? handlers[msg.method] : undefined;
+    if (!handler) fail("unknown_method", `no method ${msg.method}`);
+    if (!HOST_ONLY.has(msg.method)) {
+      if (!getPolicy()) fail("not_ready", "the extension hasn't got its policy from the host yet");
+      if (typeof msg.session !== "string" || !msg.session) fail("bad_request", "no session");
+    }
+    await tabs.load();
+    reply({ result: await handler!(msg.params ?? {}, msg.session ?? "") });
+  } catch (e) {
+    if (!(e instanceof AbuError)) console.error("abu:", msg.method, e);
+    reply({ error: wire(e, acting) });
+  }
+}
+
+function connect() {
+  if (port) return;
+  clearTimeout(retry);
+  let p: chrome.runtime.Port;
+  try {
+    p = chrome.runtime.connectNative(HOST);
+  } catch {
+    schedule();
+    return;
+  }
+  port = p;
+  setSender((m) => p.postMessage(m));
+  p.onMessage.addListener(onMessage);
+  p.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError; // read it so Chrome doesn't log it as unchecked
+    if (port === p) {
+      port = null;
+      setSender(null);
+      setPolicy(null); // fail closed until a new host sends its policy
+    }
+    schedule();
+  });
+}
+
+function schedule() {
+  clearTimeout(retry);
+  retry = setTimeout(connect, backoff);
+  backoff = Math.min(backoff * 2, 60_000);
+}
+
+tabs.watch();
+debug.watch();
+events.watch();
+chrome.alarms.create("abu-keepalive", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener(() => connect());
+void debug.cleanSlate().finally(connect);

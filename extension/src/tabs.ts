@@ -1,0 +1,145 @@
+/**
+ * Tabs and who holds them (docs/architecture.md, Tabs and ownership). The record lives in
+ * chrome.storage.session: it survives service-worker restarts and dies with the browser, like tab ids.
+ */
+import { fail } from "./errors";
+import { allows } from "./policy";
+import { emit } from "./link";
+
+export type How = "opened" | "claimed";
+export interface Hold { session: string; how: How; opened_by?: string }
+
+let holds = new Map<number, Hold>();
+let loaded: Promise<void> | null = null;
+
+export function load(): Promise<void> {
+  loaded ??= chrome.storage.session.get("holds").then(async (v) => {
+    const saved = (v.holds ?? {}) as Record<string, Hold>;
+    const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
+    holds = new Map(Object.entries(saved).map(([k, h]) => [Number(k), h] as [number, Hold]).filter(([k]) => live.has(k)));
+  });
+  return loaded;
+}
+
+const save = () => chrome.storage.session.set({ holds: Object.fromEntries(holds) });
+
+export const holdOf = (tab: number) => holds.get(tab);
+export const heldBy = (session: string) => [...holds].filter(([, h]) => h.session === session).map(([t, h]) => ({ tab: t, how: h.how }));
+export const sessionOf = (tab: number) => holds.get(tab)?.session;
+
+export function allHolds(): Record<string, { tab: number; how: How }[]> {
+  const out: Record<string, { tab: number; how: How }[]> = {};
+  for (const [tab, h] of holds) (out[h.session] ??= []).push({ tab, how: h.how });
+  return out;
+}
+
+async function getTab(tab: number): Promise<chrome.tabs.Tab> {
+  if (typeof tab !== "number") fail("bad_request", "tab must be a number");
+  try {
+    return await chrome.tabs.get(tab);
+  } catch {
+    return fail("no_tab", "there is no tab with that id (it was closed)");
+  }
+}
+
+/** The tab, if this session holds it. */
+export async function held(tab: number, session: string): Promise<chrome.tabs.Tab> {
+  const t = await getTab(tab);
+  const h = holds.get(tab);
+  if (!h || h.session !== session) fail("not_held", "this session doesn't hold that tab: open it or claim it first");
+  return t;
+}
+
+export async function list() {
+  const windows = await chrome.windows.getAll({ populate: true });
+  const tabs = windows.flatMap((w) =>
+    (w.tabs ?? []).map((t) => ({
+      tab: t.id,
+      window: w.id,
+      window_type: w.type,
+      active: t.active,
+      url: t.url ?? "",
+      title: t.title ?? "",
+      held: holds.has(t.id!) ? { session: holds.get(t.id!)!.session, how: holds.get(t.id!)!.how } : null,
+    })),
+  );
+  return { tabs, untrusted: true };
+}
+
+export async function open(session: string, url: string, active = false) {
+  if (typeof url !== "string" || !url) fail("bad_request", "tabs.open needs a url");
+  if (!allows(url)) fail("blocked_site", "that site is blocked by the site lists, or isn't http(s)");
+  let tab: chrome.tabs.Tab;
+  let focusMayMove = false;
+  const normal = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined);
+  if (normal?.id !== undefined && normal.type === "normal") {
+    tab = await chrome.tabs.create({ windowId: normal.id, url, active: Boolean(active) });
+  } else {
+    // Only app windows (or none): a new normal window, asked not to take focus. Window managers may still focus it.
+    const w = await chrome.windows.create({ url, focused: false, type: "normal" });
+    tab = w!.tabs![0];
+    focusMayMove = true;
+  }
+  holds.set(tab.id!, { session, how: "opened", opened_by: session });
+  await save();
+  return { tab: tab.id, url: tab.pendingUrl ?? tab.url ?? url, focus_may_move: focusMayMove };
+}
+
+export async function claim(session: string, tab: number) {
+  const t = await getTab(tab);
+  const h = holds.get(tab);
+  if (h && h.session !== session) fail("held_by_other", "another session holds that tab");
+  if (!h) {
+    holds.set(tab, { session, how: "claimed" });
+    await save();
+  }
+  return { tab, url: t.url ?? "", title: t.title ?? "", untrusted: true };
+}
+
+export async function release(session: string, tab: number) {
+  await held(tab, session);
+  holds.delete(tab);
+  await save();
+  return {};
+}
+
+export async function close(session: string, tab: number) {
+  await held(tab, session);
+  if (holds.get(tab)!.how !== "opened") fail("not_opened", "that tab is the user's (claimed): release it instead of closing it");
+  await chrome.tabs.remove(tab).catch(() => {});
+  for (let i = 0; i < 20; i++) {
+    if (!(await chrome.tabs.get(tab).then(() => true, () => false))) {
+      holds.delete(tab);
+      await save();
+      return { closed: true };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return fail("dialog_open", "the tab didn't close: the page is probably asking to confirm leaving", "unknown");
+}
+
+export async function activate(session: string, tab: number) {
+  await held(tab, session);
+  await chrome.tabs.update(tab, { active: true });
+  return {};
+}
+
+/** Page-opened tabs (target=_blank, window.open) belong to whoever holds the opener. */
+export function watch() {
+  chrome.tabs.onCreated.addListener(async (t) => {
+    await load();
+    const h = t.openerTabId !== undefined ? holds.get(t.openerTabId) : undefined;
+    if (!h || t.id === undefined || holds.has(t.id)) return;
+    holds.set(t.id, { session: h.session, how: "opened", opened_by: h.session });
+    await save();
+    emit("tab.opened", { tab: t.id, opener: t.openerTabId, url: t.pendingUrl ?? t.url ?? "", untrusted: true }, h.session);
+  });
+  chrome.tabs.onRemoved.addListener(async (tab) => {
+    await load();
+    const h = holds.get(tab);
+    if (!h) return;
+    holds.delete(tab);
+    await save();
+    emit("tab.closed", { tab }, h.session);
+  });
+}

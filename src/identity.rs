@@ -97,10 +97,7 @@ pub fn browser_above(pid: u32) -> Result<Browser, String> {
         let Ok(exe) = fs::read_link(format!("/proc/{cur}/exe")) else { continue };
         let Some(kind) = kind_of_exe(&exe) else { continue };
         let args = fs::read(format!("/proc/{cur}/cmdline")).unwrap_or_default();
-        let given = args
-            .split(|b| *b == 0)
-            .filter_map(|a| std::str::from_utf8(a).ok())
-            .find_map(|a| a.strip_prefix("--user-data-dir=").map(str::to_owned));
+        let given = user_data_dir_flag(&String::from_utf8_lossy(&args));
         return Ok(browser_with(kind, given.as_deref(), cur));
     }
     Err("this host wasn't started by a Chromium browser abu knows".into())
@@ -109,6 +106,30 @@ pub fn browser_above(pid: u32) -> Result<Browser, String> {
 #[cfg(not(target_os = "linux"))]
 pub fn browser_above(_pid: u32) -> Result<Browser, String> {
     Err("finding the browser is only built for Linux so far".into())
+}
+
+/// The `--user-data-dir` value from a process's cmdline. Chrome rewrites its process title, so the cmdline
+/// is often one space-joined string instead of NUL-separated arguments: then the value runs to the next
+/// ` --` flag, shortened at spaces until it names an existing folder (a path may contain spaces).
+pub fn user_data_dir_flag(cmdline: &str) -> Option<String> {
+    const FLAG: &str = "--user-data-dir=";
+    if let Some(v) = cmdline.split('\0').find_map(|a| a.strip_prefix(FLAG)) {
+        if !v.contains(' ') || Path::new(v).is_dir() {
+            return Some(v.to_owned());
+        }
+    }
+    let start = cmdline.find(FLAG)? + FLAG.len();
+    let rest = &cmdline[start..];
+    let mut v = rest.split('\0').next().unwrap_or(rest);
+    if let Some(i) = v.find(" --") {
+        v = &v[..i];
+    }
+    loop {
+        if Path::new(v).is_dir() || !v.contains(' ') {
+            return Some(v.to_owned());
+        }
+        v = &v[..v.rfind(' ').unwrap()];
+    }
 }
 
 /// The browser, given its `--user-data-dir` flag (if any): relative paths and `~` are resolved like Chrome does.
@@ -149,7 +170,7 @@ pub fn profile_holding(user_data_dir: &Path, nonce: &str) -> Result<String, Stri
     }
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => Err("no profile folder holds the extension's probe".into()),
+        0 => Err(format!("no profile folder in {} holds the extension's probe", user_data_dir.display())),
         _ => Err(format!("several profile folders hold the probe: {}", found.join(", "))),
     }
 }
@@ -217,12 +238,12 @@ impl Identity {
     }
 }
 
-/// The socket name: `brave.profile-2`, or `chromium@1a2b3c4d.default` for a non-default data folder.
+/// The socket name: `brave.profile-2`, or `chromium@<16 hex>.default` for a non-default data folder.
 pub fn key(b: &Browser, profile_dir: &str) -> String {
     let browser = if b.default_dir {
         b.kind.key.to_owned()
     } else {
-        format!("{}@{:08x}", b.kind.key, fnv1a(b.user_data_dir.to_string_lossy().as_bytes()) as u32)
+        format!("{}@{:016x}", b.kind.key, fnv1a(b.user_data_dir.to_string_lossy().as_bytes()))
     };
     format!("{browser}.{}", slug(profile_dir))
 }
@@ -312,6 +333,19 @@ mod tests {
         assert_eq!(id.profile_name, "Work");
         assert_eq!(id.email, "work@example.com");
         assert!(id.key.starts_with("chromium@") && id.key.ends_with(".profile-2"), "{}", id.key);
+    }
+
+    #[test]
+    fn user_data_dir_from_cmdlines() {
+        let spaced = tmp("my profiles");
+        let sp = spaced.to_str().unwrap();
+        let f = |c: &str| user_data_dir_flag(c);
+        assert_eq!(f("/usr/lib/chromium/chromium\0--user-data-dir=/a/b\0--x\0"), Some("/a/b".into()));
+        assert_eq!(f("/usr/lib/chromium/chromium --headless=new --user-data-dir=/a/b --no-first-run about:blank\0"),
+                   Some("/a/b".into()));
+        assert_eq!(f(&format!("chromium --user-data-dir={sp} about:blank\0")), Some(sp.into()));
+        assert_eq!(f(&format!("chromium\0--user-data-dir={sp}\0")), Some(sp.into()));
+        assert_eq!(f("chromium --profile-directory=Default\0"), None);
     }
 
     #[test]

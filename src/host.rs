@@ -393,11 +393,12 @@ fn serve(host: Arc<Host>, client: u64, stream: UnixStream) {
         let req = match proto::read_line(&mut reader, proto::MAX_TO_BROWSER) {
             Ok(Some(v)) => v,
             Ok(None) => break,
+            Err(e) if e.to_string() == "line too long" => {
+                let _ = tx.try_send(proto::error(&Value::Null, "too_large", "the request is over the 1 MiB limit"));
+                break;
+            }
             Err(e) => {
                 let _ = tx.try_send(proto::error(&Value::Null, "bad_request", e.to_string()));
-                if e.kind() == io::ErrorKind::InvalidData && e.to_string() == "line too long" {
-                    break;
-                }
                 continue;
             }
         };

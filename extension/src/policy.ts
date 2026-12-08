@@ -8,7 +8,17 @@ export interface Policy {
 
 let policy: Policy | null = null;
 
-export const setPolicy = (p: Policy | null) => { policy = p; };
+/** A host pattern as the URL parser sees hosts (IDN to punycode, case, trailing dot). Unparseable patterns
+ * are refused: dropping one could widen an allow list. */
+export function host(pattern: string): string {
+  const h = new URL("http://" + pattern).hostname.replace(/\.$/, "");
+  if (!h || h.includes("/")) throw new Error("bad host pattern");
+  return h;
+}
+
+export const setPolicy = (p: Policy | null) => {
+  policy = p && { ...p, allow: p.allow.map(host), block: p.block.map(host) };
+};
 export const getPolicy = () => policy;
 
 /** Whether a page at `url` may be acted on: http(s) and about:blank only, block wins, a non-empty allow limits. */

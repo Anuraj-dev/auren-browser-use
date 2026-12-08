@@ -8,12 +8,18 @@ import * as debug from "./debugger";
 import * as events from "./events";
 import * as tabs from "./tabs";
 import { inTab } from "./queue";
+import * as page from "./page";
+import * as input from "./input";
 
 const HOST = "dev.auren.abu";
 const ACTING = new Set(["tabs.open", "tabs.close", "page.navigate", "files.set", "dialog.answer"]);
 
 type Params = Record<string, any>;
 type Handler = (p: Params, session: string) => Promise<unknown>;
+
+/** A page or input method: runs through the common path (page.withPage). */
+const onPage = (f: (tab: number, session: string, p: Params) => Promise<unknown>, acts = false): Handler =>
+  (p, s) => page.withPage(p.tab, s, () => f(p.tab, s, p), acts);
 
 const handlers: Record<string, Handler> = {
   "identity.probe": async (p) => {
@@ -31,7 +37,6 @@ const handlers: Record<string, Handler> = {
     return {};
   },
   ping: async () => ({}),
-  "_cdp": async (p, s) => { await debug.attach(p.tab, s); return debug.cdp(p.tab, p.cmd, p.params ?? {}); },
   status: async () => ({
     extension: chrome.runtime.getManifest().version,
     file_access: await chrome.extension.isAllowedFileSchemeAccess(),
@@ -46,12 +51,19 @@ const handlers: Record<string, Handler> = {
   "tabs.close": (p, s) => inTab(p.tab, () => tabs.close(s, p.tab)),
   "tabs.activate": (p, s) => tabs.activate(s, p.tab),
   "downloads.list": (p) => events.list(p.since),
-  "dialog.answer": (p, s) =>
-    inTab(p.tab, async () => {
-      await tabs.held(p.tab, s);
-      await debug.answerDialog(p.tab, String(p.dialog), p.accept, p.text);
-      return {};
-    }),
+  "dialog.answer": (p, s) => page.answer(p.tab, s, p),
+  "page.navigate": onPage(page.navigate, true),
+  "page.snapshot": onPage(page.snapshot),
+  "page.inspect": onPage(page.inspect),
+  "page.screenshot": onPage(page.screenshot),
+  "page.eval": onPage(page.evaluate),
+  "input.click": onPage(input.click, true),
+  "input.type": onPage(input.type, true),
+  "input.press": onPage(input.press, true),
+  "input.scroll": onPage(input.scroll, true),
+  "input.select": onPage(input.select, true),
+  "input.hover": onPage(input.hover, true),
+  "files.set": onPage(input.setFiles, true),
 };
 
 const HOST_ONLY = new Set(["identity.probe", "policy.set", "ping"]);

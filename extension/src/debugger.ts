@@ -13,13 +13,20 @@ const cancelled = new Set<number>();
 const turns = new Map<string, Set<number>>();
 const idle = new Map<number, ReturnType<typeof setTimeout>>();
 const dialogs = new Map<number, { id: string; type: string }>();
-const choosers = new Map<string, { tab: number; backendNodeId: number; multiple: boolean }>();
+const choosers = new Map<string, { tab: number; backendNodeId: number; frameId: string; multiple: boolean }>();
+const generations = new Map<number, number>();
 let counter = 0;
 
 type Listener = (tab: number, method: string, params: any) => void;
-const listeners: Listener[] = [];
-/** Lets other modules (the page model) follow CDP events. */
-export const onCdpEvent = (l: Listener) => listeners.push(l);
+const listeners = new Set<Listener>();
+/** Lets other modules (the page model) follow CDP events. Returns a function that stops it. */
+export function onCdpEvent(l: Listener): () => void {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
+
+/** Counts attachments of a tab: what an earlier attachment created (isolated worlds) is gone in a new one. */
+export const generation = (tab: number) => generations.get(tab) ?? 0;
 
 export async function cdp<T = any>(tab: number, method: string, params: object = {}): Promise<T> {
   try {
@@ -43,6 +50,7 @@ export async function attach(tab: number, session: string): Promise<void> {
       fail("unsupported_page", "this page can't be debugged (a browser or extension page)");
     }
     attached.add(tab);
+    generations.set(tab, generation(tab) + 1);
     await cdp(tab, "Page.enable");
     await cdp(tab, "Emulation.setFocusEmulationEnabled", { enabled: true });
     await cdp(tab, "Page.setInterceptFileChooserDialog", { enabled: true });
@@ -125,7 +133,7 @@ export function watch() {
     } else if (method === "Page.fileChooserOpened") {
       const id = `c${++counter}`;
       for (const [k, c] of choosers) if (c.tab === tab) choosers.delete(k); // one open chooser per tab
-      choosers.set(id, { tab, backendNodeId: params.backendNodeId, multiple: params.mode === "selectMultiple" });
+      choosers.set(id, { tab, backendNodeId: params.backendNodeId, frameId: params.frameId, multiple: params.mode === "selectMultiple" });
       if (holder) emit("filechooser.opened", { tab, chooser: id, multiple: params.mode === "selectMultiple" }, holder);
     } else if (method === "Page.frameNavigated" && !params.frame?.parentId) {
       for (const [k, c] of choosers) if (c.tab === tab) choosers.delete(k);

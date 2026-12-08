@@ -1,0 +1,212 @@
+/**
+ * The page as text (docs/protocol.md, page.snapshot): Accessibility.getFullAXTree per same-process frame,
+ * joined to DOM facts by backendDOMNodeId, plus clickable elements the AX tree misses. One node per line,
+ * names and values JSON-quoted so page text can't break a line or forge one.
+ */
+import { frameAllowed, frames, mainFrame, send, type Frame } from "./element";
+import { allows } from "./policy";
+import * as refs from "./refs";
+
+export interface Options { interactive: boolean; max_chars: number }
+export interface Snapshot { text: string; refs: Record<string, { role: string; name: string }>; truncated: boolean; doc: string }
+
+const MAX_NODES = 5000;
+const INTERACTIVE = new Set(["button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option",
+  "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem", "DisclosureTriangle"]);
+// Structure without meaning of its own: its children are shown in its place.
+const FLAT = new Set(["generic", "none", "presentation", "paragraph", "RootWebArea", "LayoutTable", "LayoutTableRow",
+  "LayoutTableCell", "LabelText", "strong", "emphasis", "code", "time", "mark", "subscript", "superscript", "Abbr", "Ruby"]);
+const SKIP = new Set(["InlineTextBox", "ListMarker", "LineBreak"]);
+// Controls whose children are their own insides (the editor, a select's options): shown by value instead.
+const LEAF = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"]);
+
+/** JSON-quoted, with the line separators some readers split on escaped too. */
+const q = (s: string) => JSON.stringify(s).replace(/[\u0085\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+
+function shortUrl(url: string, base: string) {
+  try {
+    const u = new URL(url);
+    return u.origin === new URL(base).origin ? u.pathname + u.search + u.hash : url;
+  } catch {
+    return url;
+  }
+}
+
+interface DomFact { password?: boolean; clickable?: boolean; src?: string }
+
+/** What the AX tree doesn't say: password inputs, iframe sources, and elements that look clickable. */
+async function domFacts(tab: number): Promise<Map<number, DomFact>> {
+  const s = await send(tab, "DOMSnapshot.captureSnapshot", { computedStyles: ["cursor"] });
+  const str: string[] = s.strings;
+  const out = new Map<number, DomFact>();
+  for (const d of s.documents) {
+    const n = d.nodes;
+    const cursor = new Map<number, string>();
+    d.layout.nodeIndex.forEach((ni: number, li: number) => cursor.set(ni, str[d.layout.styles[li][0]]));
+    for (let i = 0; i < n.backendNodeId.length; i++) {
+      const tag = str[n.nodeName[i]];
+      const attrs: number[] = n.attributes?.[i] ?? [];
+      const attr = (a: string) => {
+        for (let k = 0; k < attrs.length; k += 2) if (str[attrs[k]].toLowerCase() === a) return str[attrs[k + 1]];
+        return undefined;
+      };
+      const f: DomFact = {};
+      if (tag === "INPUT" && attr("type")?.toLowerCase() === "password") f.password = true;
+      if (tag === "IFRAME" || tag === "FRAME") f.src = attr("src") ?? "";
+      const c = cursor.get(i);
+      if (c !== undefined && ((c === "pointer" && cursor.get(n.parentIndex[i]) !== "pointer") || attr("onclick") !== undefined)) f.clickable = true;
+      if (f.password || f.clickable || f.src !== undefined) out.set(n.backendNodeId[i], f);
+    }
+  }
+  return out;
+}
+
+interface Line { depth: number; s: string; ref?: string; role?: string; name?: string; textKey?: string; raw?: string }
+
+export async function read(tab: number, opts: Options): Promise<Snapshot> {
+  const fs = await frames(tab);
+  const main = mainFrame(fs);
+  const m = await refs.minter(tab);
+  m.documents(new Map([...fs.values()].map((f) => [f.id, f.loaderId])));
+  const reachable = (f: Frame): boolean => frameAllowed(f, fs) && (!f.parentId || (fs.has(f.parentId) && reachable(fs.get(f.parentId)!)));
+  const owners = new Map<number, Frame>();
+  const trees = new Map<string, any[]>();
+  for (const f of fs.values()) {
+    if (f.parentId) {
+      const o = await send(tab, "DOM.getFrameOwner", { frameId: f.id }).catch((e) => {
+        if (e.code === "dialog_open") throw e;
+        return null;
+      });
+      if (o) owners.set(o.backendNodeId, f);
+    }
+    if (reachable(f)) trees.set(f.id, (await send(tab, "Accessibility.getFullAXTree", { frameId: f.id })).nodes);
+  }
+  const dom = await domFacts(tab);
+  const lines: Line[] = [];
+  let truncated = false;
+  let size = 0;
+  const push = (l: Line) => {
+    lines.push(l);
+    size += l.s.length + 2 * l.depth + 1;
+  };
+
+  const walkFrame = (f: Frame, depth: number) => {
+    const nodes = trees.get(f.id) ?? [];
+    const byId = new Map<string, any>(nodes.map((n) => [n.nodeId, n]));
+    let count = 0;
+    const interactiveBelow = new Map<string, boolean>();
+    const hasInteractive = (n: any): boolean => {
+      if (!interactiveBelow.has(n.nodeId)) {
+        interactiveBelow.set(n.nodeId, false);
+        interactiveBelow.set(n.nodeId, (n.childIds ?? []).some((id: string) => {
+          const c = byId.get(id);
+          return c && ((!c.ignored && INTERACTIVE.has(c.role?.value)) || hasInteractive(c));
+        }));
+      }
+      return interactiveBelow.get(n.nodeId)!;
+    };
+    const textOf = (n: any): string => {
+      let out = "";
+      const go = (x: any) => {
+        if (!x || out.length > 150) return;
+        if (x.role?.value === "StaticText") out += " " + (x.name?.value ?? "");
+        else for (const id of x.childIds ?? []) go(byId.get(id));
+      };
+      go(n);
+      return flat(out);
+    };
+
+    const visit = (id: string, depth: number, ctx: string, inside: boolean, parentKey: string) => {
+      if (size > opts.max_chars) return void (truncated = true);
+      if (++count > MAX_NODES) return void (truncated = true);
+      const n = byId.get(id);
+      if (!n) return;
+      const role: string = n.role?.value ?? "";
+      if (SKIP.has(role)) return;
+      const kids = (d: number, c: string, ins: boolean) => {
+        for (const k of n.childIds ?? []) visit(k, d, c, ins, `${f.id}:${n.nodeId}`);
+      };
+      if (n.ignored) return kids(depth, ctx, inside);
+      const name = String(n.name?.value ?? "");
+      const back: number | undefined = n.backendDOMNodeId;
+      if (role === "Iframe" || role === "IframePresentational") return iframe(back, depth, f);
+      if (role === "StaticText") {
+        const t = name.replace(/\s+/g, " ");
+        if (opts.interactive || !t.trim() || (ctx && ctx.includes(t.trim()))) return;
+        const last = lines[lines.length - 1];
+        if (last?.textKey === parentKey && last.depth === depth) {
+          last.raw += t;
+          last.s = `- text: ${q(cut(flat(last.raw!), 300))}`;
+        } else push({ depth, s: `- text: ${q(cut(flat(t), 300))}`, textKey: parentKey, raw: t });
+        return;
+      }
+      const props: Record<string, any> = Object.fromEntries((n.properties ?? []).map((p: any) => [p.name, p.value?.value]));
+      let shown = role;
+      let interactive = INTERACTIVE.has(role);
+      if (!interactive && props.editable && props.focusable) [shown, interactive] = ["textbox", true];
+      if (!interactive && !inside && back && dom.get(back)?.clickable && !hasInteractive(n)) [shown, interactive] = ["clickable", true];
+      const leaf = LEAF.has(role) || shown === "textbox";
+      if (!interactive && (FLAT.has(role) || (!name && (role === "group" || role === "Section")) || (opts.interactive && role !== "heading"))) {
+        return kids(depth, ctx, inside);
+      }
+      const label = name || (shown === "clickable" ? textOf(n) : "");
+      const ref = interactive && back ? m.ref(f.id, f.loaderId, back, role, name, shown) : undefined;
+      let s = `- ${shown}`;
+      if (label) s += " " + q(cut(flat(label), 150));
+      if (ref) s += ` [ref=${ref}]`;
+      if (props.level) s += ` [level=${props.level}]`;
+      if (props.checked === "true") s += " [checked]";
+      else if (props.checked === "mixed") s += " [checked=mixed]";
+      if (props.pressed === "true") s += " [pressed]";
+      if (props.selected === true) s += " [selected]";
+      if (props.expanded === true) s += " [expanded]";
+      if (props.disabled === true) s += " [disabled]";
+      if (role === "link" && props.url) s += ` → ${q(cut(shortUrl(String(props.url), f.url), 200))}`;
+      if (leaf) {
+        const v = n.value?.value;
+        if (back && dom.get(back)?.password) {
+          if (v) s += ": [password]";
+        } else if (v !== undefined && v !== "") s += ": " + q(cut(String(v), 300));
+      }
+      push({ depth, s, ref, role: shown, name: label });
+      if (!leaf) kids(depth + 1, label, inside || interactive);
+    };
+
+    const root = nodes.find((n) => !n.parentId) ?? nodes[0];
+    if (root) visit(root.nodeId, depth, "", false, "");
+  };
+
+  const iframe = (back: number | undefined, depth: number, parent: Frame) => {
+    const f = back !== undefined ? owners.get(back) : undefined;
+    if (f) {
+      const origin = f.origin && f.origin !== "null" && f.origin !== "://" ? f.origin : f.url;
+      if (!reachable(f)) return push({ depth, s: `- iframe ${q(origin)} [blocked]` });
+      push({ depth, s: `- iframe ${q(origin)}` });
+      return walkFrame(f, depth + 1);
+    }
+    let url = "";
+    try {
+      url = new URL((back !== undefined && dom.get(back)?.src) || "about:blank", parent.url).href;
+    } catch {}
+    const origin = url.startsWith("http") ? new URL(url).origin : url;
+    push({ depth, s: `- iframe ${q(origin)} ${url.startsWith("http") && !allows(url) ? "[blocked]" : "[cross-site, not read]"}` });
+  };
+
+  if (trees.has(main.id)) walkFrame(main, 0);
+
+  let text = "";
+  const shownRefs: Snapshot["refs"] = {};
+  for (const l of lines) {
+    const s = "  ".repeat(l.depth) + l.s;
+    if (text.length + s.length + 1 > opts.max_chars) {
+      truncated = true;
+      break;
+    }
+    text += (text ? "\n" : "") + s;
+    if (l.ref) shownRefs[l.ref] = { role: l.role!, name: l.name! };
+  }
+  await m.save();
+  return { text, refs: shownRefs, truncated, doc: main.loaderId };
+}

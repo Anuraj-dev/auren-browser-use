@@ -1,0 +1,28 @@
+<!doctype html>
+<title>Clicks</title>
+<h1>Clicks</h1>
+<p>Things to press.</p>
+<button id=add onclick="const li = document.createElement('li'); li.textContent = 'Item ' + (list.children.length + 1); list.append(li)">Add item</button>
+<ul id=list></ul>
+<button onclick="this.textContent = 'Renamed'">Rename me</button>
+<button onclick="this.remove()">Remove me</button>
+<div style="position: relative; display: inline-block">
+  <button onclick="document.title = 'covered clicked'">Covered</button>
+  <div style="position: absolute; inset: 0; background: rgba(0, 0, 0, 0.1)"></div>
+</div>
+<div style="cursor: pointer" onclick="details.textContent = 'Details open'">Open details</div>
+<p id=details></p>
+<label><input type=checkbox checked> Remember me</label>
+<button onclick="answer.textContent = confirm('Sure?') ? 'Answer: yes' : 'Answer: no'">Ask</button>
+<p id=answer></p>
+<input type=file multiple aria-label="Attachment" onchange="picked.textContent = 'Files: ' + [...this.files].map(f => f.name).join(', ')">
+<p id=picked></p>
+<button onmouseenter="hovered.textContent = 'Hovered'">Hover me</button>
+<p id=hovered></p>
+<select aria-label="Color" onchange="color.textContent = 'Color: ' + this.value"><option value=r>Red</option><option value=g>Green</option><option value=b>Blue</option></select>
+<p id=color></p>
+<a href="/blank.html">Go to blank</a>
+<a href="/inner.html" download>Download inner</a>
+<input id=far aria-label="Far field">
+<div style="height: 3000px"></div>
+<button>Bottom</button>

@@ -1,0 +1,11 @@
+<!doctype html>
+<title>Frames</title>
+<h1>Frames</h1>
+<iframe id=same src="inner.html" title="same"></iframe>
+<iframe id=cross title="cross"></iframe>
+<iframe id=blocked title="blocked"></iframe>
+<script>
+  const port = location.port;
+  cross.src = `http://localhost:${port}/inner.html`;
+  blocked.src = `http://blocked.localhost:${port}/inner.html`;
+</script>

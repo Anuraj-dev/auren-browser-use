@@ -31,3 +31,17 @@ export function wire(e: unknown, acting: boolean): { code: string; message: stri
   if (acting) out.applied = "unknown";
   return out;
 }
+
+/**
+ * Runs an acting method. `sent()` marks the moment input reaches the page: an AbuError after it that doesn't
+ * say otherwise has `applied: "unknown"` (before it, the wire default `"no"` holds).
+ */
+export async function acting<T>(work: (sent: () => void) => Promise<T>): Promise<T> {
+  let reached = false;
+  try {
+    return await work(() => { reached = true; });
+  } catch (e) {
+    if (reached && e instanceof AbuError && e.applied === undefined) throw new AbuError(e.code, e.message, "unknown", e.data);
+    throw e;
+  }
+}

@@ -14,16 +14,19 @@ export interface Ref {
 }
 
 const maps = new Map<number, { byKey: Map<string, Ref>; byRef: Map<string, Ref> }>();
-let counters: Record<string, number> | null = null;
+let counters: Promise<Record<string, number>> | null = null; // one object for every tab, loaded once
 
 const key = (frameId: string, loaderId: string, node: number) => `${frameId}|${loaderId}|${node}`;
 
 export const lookup = (tab: number, ref: string): Ref | undefined => maps.get(tab)?.byRef.get(ref);
 
+/** A closed tab's refs. Its counter stays: tab ids aren't reused, and a ref is never minted twice anyway. */
+export const forget = (tab: number) => maps.delete(tab);
+
 /** A snapshot's view of the tab's refs: reuse or mint, then save() before any ref is handed out. */
 export async function minter(tab: number) {
-  counters ??= ((await chrome.storage.session.get("refCounters")).refCounters ?? {}) as Record<string, number>;
-  const c = counters;
+  counters ??= chrome.storage.session.get("refCounters").then((v) => (v.refCounters ?? {}) as Record<string, number>);
+  const c = await counters;
   if (!maps.has(tab)) maps.set(tab, { byKey: new Map(), byRef: new Map() });
   const m = maps.get(tab)!;
   const drop = (r: Ref) => {

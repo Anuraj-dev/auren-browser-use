@@ -1,0 +1,384 @@
+"""M3: page model (snapshot, refs, diffs), actions and read-back checks, in one headless browser."""
+
+import base64
+import json
+import queue
+import re
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from harness import PAGES, Browser, abu_client
+
+
+def ref(snapshot: str, role: str, name: str) -> str:
+    m = re.search(re.escape(f"- {role} {json.dumps(name)} [ref=") + r"(e\d+)\]", snapshot)
+    assert m, f"no {role} {name!r} in:\n{snapshot}"
+    return m.group(1)
+
+
+class Page(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.uploads = tempfile.mkdtemp(prefix="abu-uploads-")
+        Path(cls.uploads, "report.txt").write_text("quarterly numbers")
+        cls.b = Browser(config=f'block = ["blocked.localhost"]\nupload_dirs = ["{cls.uploads}"]\n').__enter__()
+        cls.c = cls.b.c
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.__exit__(None, None, None)
+        shutil.rmtree(cls.uploads, ignore_errors=True)
+
+    # --- helpers ---
+
+    def event(self, name: str, tab: int, timeout: float = 10) -> dict:
+        end = time.monotonic() + timeout
+        while True:
+            e = self.c.next_event(timeout=max(0.01, end - time.monotonic()))
+            if e is None:
+                raise AssertionError("connection closed")
+            if e["event"] == name and e["params"].get("tab") == tab:
+                return e["params"]
+
+    def open(self, page: str) -> tuple[int, dict]:
+        """A fresh background tab on a test page, and its first snapshot."""
+        tab = self.c.call("tabs.open", url=self.b.url(page))["tab"]
+        self.event("page.loaded", tab)
+        self.addCleanup(lambda: self.c.call("tabs.close", tab=tab))
+        return tab, self.c.call("page.snapshot", tab=tab)
+
+    def fails(self, code: str, method: str, **params) -> abu_client.AbuError:
+        with self.assertRaises(abu_client.AbuError) as cm:
+            self.c.call(method, **params)
+        self.assertEqual(cm.exception.code, code, cm.exception.message)
+        return cm.exception
+
+    def eval(self, tab: int, expression: str):
+        return self.c.call("page.eval", tab=tab, expression=expression)["value"]
+
+    # --- snapshot and refs ---
+
+    def test_snapshot_format_and_stable_refs(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        for line in ['- heading "Clicks" [level=1]', '- text: "Things to press."']:
+            self.assertIn(line, text.splitlines())
+        add = ref(text, "button", "Add item")
+        self.assertRegex(text, r'- checkbox "Remember me" \[ref=e\d+\] \[checked\]')
+        self.assertRegex(text, r'- link "Go to blank" \[ref=e\d+\] → "/blank.html"')
+        self.assertRegex(text, r'- combobox "Color" \[ref=e\d+\]: "Red"')
+        ref(text, "clickable", "Open details")
+        self.assertTrue(s["untrusted"])
+        self.assertFalse(s["truncated"])
+        self.assertEqual(s["refs"][add], {"role": "button", "name": "Add item"})
+
+        again = self.c.call("page.snapshot", tab=tab)
+        self.assertEqual(again["refs"], s["refs"])
+        self.assertGreater(again["revision"], s["revision"])
+        self.c.call("input.click", tab=tab, ref=add)
+        after = self.c.call("page.snapshot", tab=tab)
+        for r, v in s["refs"].items():
+            self.assertEqual(after["refs"][r], v)
+
+        brief = self.c.call("page.snapshot", tab=tab, interactive=True)
+        self.assertNotIn("- text:", brief["snapshot"])
+        self.assertIn('- heading "Clicks" [level=1]', brief["snapshot"])
+        self.assertEqual(ref(brief["snapshot"], "button", "Add item"), add)
+
+        short = self.c.call("page.snapshot", tab=tab, max_chars=120)
+        self.assertTrue(short["truncated"])
+        self.assertLessEqual(len(short["snapshot"]), 120)
+
+    def test_stale_refs(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        remove, rename, add = ref(text, "button", "Remove me"), ref(text, "button", "Rename me"), ref(text, "button", "Add item")
+        self.c.call("input.click", tab=tab, ref=remove)
+        e = self.fails("stale_ref", "input.click", tab=tab, ref=remove)
+        self.assertEqual(e.applied, "no")
+
+        o = self.c.call("input.click", tab=tab, ref=rename)["observation"]
+        self.assertEqual(o["kind"], "diff")
+        self.assertIn('button "Renamed"', o["text"])
+        self.assertNotEqual(ref(o["text"], "button", "Renamed"), rename)   # a new meaning gets a new ref
+        self.fails("stale_ref", "input.click", tab=tab, ref=rename)
+
+        o = self.c.call("input.click", tab=tab, ref=ref(text, "link", "Go to blank"))["observation"]
+        self.assertEqual(o["kind"], "full")                                 # another document
+        self.assertIn('- text: "Nothing here."', o["text"])
+        self.fails("stale_ref", "input.click", tab=tab, ref=add)
+        back = self.c.call("page.navigate", tab=tab, action="back")
+        self.assertTrue(back["url"].endswith("/click.html"))
+        self.assertIn('button "Add item"', back["observation"]["text"])
+        self.fails("stale_ref", "input.click", tab=tab, ref=add)            # refs die with their document
+
+    # --- click, hover ---
+
+    def test_click_delivered_and_not_hit(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "button", "Add item"))
+        self.assertTrue(r["delivered"])
+        o = r["observation"]
+        self.assertEqual((o["kind"], o["base"]), ("diff", s["revision"]))
+        self.assertTrue(o["settled"])
+        self.assertIn('+    - text: "Item 1"', o["text"].splitlines())
+
+        e = self.fails("not_hit", "input.click", tab=tab, ref=ref(text, "button", "Covered"))
+        self.assertEqual(e.applied, "no")
+        self.assertEqual(self.eval(tab, "document.title"), "Clicks")
+
+        o = self.c.call("input.click", tab=tab, ref=ref(text, "clickable", "Open details"))["observation"]
+        self.assertIn('"Details open"', o["text"])
+        o = self.c.call("input.hover", tab=tab, ref=ref(text, "button", "Hover me"))["observation"]
+        self.assertIn('"Hovered"', o["text"])
+
+        listed = {t["tab"]: t for t in self.c.call("tabs.list")["tabs"]}
+        self.assertFalse(listed[tab]["active"])                              # all of this in a background tab
+
+    def test_download_and_trusted_clicks(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "link", "Download inner"), expect_download=True)
+        d = r["download"]
+        self.assertEqual(d["attribution"], "likely")
+        self.assertTrue(d["path"].endswith(".html"), d)
+
+        x, y = self.eval(tab, "(() => { const r = add.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+        r = self.c.call("input.click", tab=tab, x=x, y=y)
+        self.assertTrue(r["delivered"])
+        self.assertIn('"Item 1"', r["observation"]["text"])
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "button", "Add item"), strategy="script")
+        self.assertIn('"Item 2"', r["observation"]["text"])
+
+    # --- typing ---
+
+    def test_type_checks(self):
+        tab, s = self.open("form.html")
+        text = s["snapshot"]
+        msg = ref(text, "textbox", "Message")
+        r = self.c.call("input.type", tab=tab, ref=msg, text="see you at 6")
+        self.assertEqual(r["check"], "ok")
+        self.assertIn('textbox "Message" [ref=%s]: "see you at 6"' % msg, r["observation"]["text"])
+
+        r = self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "Shouty"), text="hello", submit=True)
+        self.assertEqual((r["check"], r["value"]), ("differs", "HELLO"))
+        self.assertEqual(self.eval(tab, "shouted.textContent"), "")         # no Enter when it didn't check out
+
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "Single line"), text="one\ntwo")["check"], "lines")
+
+        r = self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "Password"), text="hunter2")
+        self.assertEqual(r["check"], "ok")
+        self.assertNotIn("value", r)
+        self.assertNotIn("hunter2", json.dumps(r))
+        self.assertNotIn("hunter2", self.c.call("page.snapshot", tab=tab)["snapshot"])
+        self.assertIn('[ref=%s]: [password]' % ref(text, "textbox", "Password"), self.c.call("page.snapshot", tab=tab)["snapshot"])
+        r = self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "PIN"), text="123456")
+        self.assertEqual(r["check"], "differs")
+        self.assertNotIn("value", r)
+        self.assertNotIn("1234", json.dumps(r))
+
+        notes = ref(text, "textbox", "Notes")
+        self.c.call("input.type", tab=tab, ref=notes, text="abc")
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=notes, text="def", replace=False)["check"], "ok")
+        self.assertEqual(self.c.call("page.inspect", tab=tab, ref=notes)["value"], "abcdef")
+        self.c.call("input.type", tab=tab, ref=notes, text="xyz")
+        self.assertEqual(self.c.call("page.inspect", tab=tab, ref=notes)["value"], "xyz")
+
+        chat = ref(text, "textbox", "Chat message")
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=chat, text="hi there")["check"], "ok")
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=chat, text=" again", replace=False)["check"], "ok")
+        self.assertEqual(self.c.call("page.inspect", tab=tab, ref=chat)["value"], "hi there again")
+
+        r = self.c.call("input.type", tab=tab, ref=msg, text="ping", submit=True)
+        self.assertEqual(r["check"], "ok")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
+        self.assertIn('"Sent: ping"', r["observation"]["text"])
+
+    # --- keys, wheel, selects ---
+
+    def test_press_scroll_select(self):
+        tab, s = self.open("form.html")
+        text = s["snapshot"]
+        to, msg = ref(text, "textbox", "To"), ref(text, "textbox", "Message")
+        self.c.call("input.type", tab=tab, ref=to, text="ann")
+        e = self.fails("not_focused", "input.press", tab=tab, ref=msg, keys="Enter")
+        self.assertEqual(e.applied, "no")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        self.c.call("input.press", tab=tab, ref=to, keys="Control+A")
+        self.c.call("input.press", tab=tab, ref=to, keys="Backspace")
+        self.assertEqual(self.eval(tab, "to.value"), "")
+        self.c.call("input.press", tab=tab, keys="Tab")
+        self.assertEqual(self.eval(tab, "document.activeElement.id"), "msg")
+        self.fails("bad_request", "input.press", tab=tab, keys="Hyper+Q")
+
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        self.assertFalse(self.c.call("input.scroll", tab=tab, direction="up")["moved"])
+        self.assertTrue(self.c.call("input.scroll", tab=tab, direction="down")["moved"])
+        self.assertGreater(self.eval(tab, "scrollY"), 100)
+        self.assertTrue(self.c.call("input.scroll", tab=tab, direction="up", amount=5)["moved"])
+        self.assertEqual(self.eval(tab, "scrollY"), 0)
+
+        color = ref(text, "combobox", "Color")
+        r = self.c.call("input.select", tab=tab, ref=color, values=["Green"])
+        self.assertEqual(r["selected"], ["Green"])
+        self.assertIn('"Color: g"', r["observation"]["text"])
+        self.assertEqual(self.c.call("input.select", tab=tab, ref=color, values=["b"])["selected"], ["Blue"])
+        e = self.fails("bad_request", "input.select", tab=tab, ref=color, values=["Purple"])
+        self.assertEqual(e.applied, "no")
+
+        # the far button is off-screen: clicking scrolls it into view first
+        self.assertTrue(self.c.call("input.click", tab=tab, ref=ref(text, "button", "Bottom"))["delivered"])
+
+    # --- guards and inspect ---
+
+    def test_expect_guards(self):
+        tab, s = self.open("form.html")
+        text = s["snapshot"]
+        send, msg, chat, post = (ref(text, "button", "Send"), ref(text, "textbox", "Message"),
+                                 ref(text, "textbox", "Chat message"), ref(text, "button", "Post"))
+        self.c.call("input.type", tab=tab, ref=msg, text="see you at 6")
+        cases = [
+            ({"url": "https://example.com/"}, "url"),
+            ({"name": "Delete"}, "name"),
+            ({"field": msg, "value": "see you at 7"}, "value"),
+            ({"field": chat, "same_form": True}, "same_form"),
+        ]
+        for expect, guard in cases:
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=send, expect=expect)
+            self.assertEqual((e.applied, e.data["guard"]), ("no", guard))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Go"),
+                       expect={"field": ref(text, "textbox", "First"), "same_form": True})
+        self.assertEqual(e.data["guard"], "same_form")
+
+        self.c.call("input.click", tab=tab, ref=post, expect={"field": chat, "same_form": True, "name": "Post"})
+        ok = {"url": self.b.url("form.html"), "name": "Send", "field": msg, "value": "see you at 6", "same_form": True}
+        self.c.call("input.click", tab=tab, ref=send, expect=ok)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: see you at 6")
+
+    def test_inspect(self):
+        tab, s = self.open("form.html")
+        text = s["snapshot"]
+        ins = lambda role, name: self.c.call("page.inspect", tab=tab, ref=ref(text, role, name))
+        search = ins("searchbox", "Search mail")
+        self.assertEqual((search["role"], search["editable"], search["search"]), ("searchbox", True, True))
+        msg, to, send = ins("textbox", "Message"), ins("textbox", "To"), ins("button", "Send")
+        self.assertFalse(msg["search"])
+        self.assertEqual(msg["value"], "")
+        self.assertEqual(msg["form"], send["form"])
+        self.assertEqual(to["form"], send["form"])
+        self.assertNotEqual(search["form"], send["form"])
+        self.assertEqual(ins("textbox", "Chat message")["form"], ins("button", "Post")["form"])
+        self.assertNotEqual(ins("textbox", "Chat message")["form"], send["form"])
+        self.assertNotIn("form", ins("button", "Go"))                  # two text fields around it: no composer
+        self.assertTrue(ins("textbox", "Chat message")["editable"])
+        self.assertFalse(send["editable"])
+        self.c.call("input.type", tab=tab, ref=ref(text, "textbox", "Password"), text="hunter2")
+        self.assertNotIn("value", ins("textbox", "Password"))
+
+    # --- dialogs and files ---
+
+    def test_dialog(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "button", "Ask"))
+        self.assertTrue(r["delivered"])
+        self.assertEqual(r["observation"]["kind"], "none")
+        d = self.event("dialog.opened", tab)
+        self.assertEqual((d["type"], d["message"]), ("confirm", "Sure?"))
+        self.fails("dialog_open", "page.snapshot", tab=tab)
+        e = self.fails("dialog_open", "input.click", tab=tab, ref=ref(text, "button", "Add item"))
+        self.assertEqual(e.applied, "no")
+        o = self.c.call("dialog.answer", tab=tab, dialog=d["dialog"], accept=True)["observation"]
+        self.assertEqual(o["kind"], "diff")
+        self.assertIn('"Answer: yes"', o["text"])
+        self.fails("stale_ref", "dialog.answer", tab=tab, dialog=d["dialog"], accept=True)
+
+    def test_files(self):
+        tab, s = self.open("click.html")
+        attach = ref(s["snapshot"], "button", "Attachment")
+        self.c.call("input.click", tab=tab, ref=attach)
+        ch = self.event("filechooser.opened", tab)
+        self.assertTrue(ch["multiple"])
+        e = self.fails("upload_denied", "files.set", tab=tab, chooser=ch["chooser"], paths=[str(PAGES / "blank.html")])
+        self.assertEqual(e.applied, "no")
+        r = self.c.call("files.set", tab=tab, chooser=ch["chooser"], paths=[str(Path(self.uploads, "report.txt"))])
+        self.assertEqual(r["files"], ["report.txt"])
+        self.assertIn('"Files: report.txt"', r["observation"]["text"])
+        self.fails("stale_ref", "files.set", tab=tab, chooser=ch["chooser"], paths=[str(Path(self.uploads, "report.txt"))])
+        r = self.c.call("files.set", tab=tab, ref=attach, paths=[str(Path(self.uploads, "report.txt"))] * 2)
+        self.assertIn('"Files: report.txt, report.txt"', r["observation"]["text"])
+
+    # --- screenshots, frames, eval, policy ---
+
+    def test_screenshot(self):
+        tab, s = self.open("click.html")
+        shot = self.c.call("page.screenshot", tab=tab)
+        png = base64.b64decode(shot["data"])
+        self.assertEqual((png[:8], shot["mime"]), (b"\x89PNG\r\n\x1a\n", "image/png"))
+        self.assertGreater(shot["width"], 100)
+        labelled = self.c.call("page.screenshot", tab=tab, labels=True)
+        self.assertEqual(labelled["revision"], s["revision"])
+        self.assertEqual(base64.b64decode(labelled["data"])[:4], b"\x89PNG")
+        self.assertEqual((labelled["width"], labelled["height"]), (shot["width"], shot["height"]))
+        self.assertNotEqual(labelled["data"], shot["data"])
+        jpeg = self.c.call("page.screenshot", tab=tab, format="jpeg", quality=50)
+        self.assertEqual(base64.b64decode(jpeg["data"])[:2], b"\xff\xd8")
+
+    def test_frames(self):
+        tab, s = self.open("frames.html")
+        lines = s["snapshot"].splitlines()
+        port = self.b.server.server_address[1]
+        self.assertIn(f'- iframe "http://127.0.0.1:{port}"', lines)
+        self.assertIn(f'- iframe "http://localhost:{port}" [cross-site, not read]', lines)
+        self.assertIn(f'- iframe "http://blocked.localhost:{port}" [blocked]', lines)
+        inner = ref(s["snapshot"], "button", "Inner button")
+        self.assertIn('    - button "Inner button" [ref=%s]' % inner, ["  " + x for x in lines])
+        o = self.c.call("input.click", tab=tab, ref=inner)["observation"]
+        self.assertIn('button "Inner pressed"', o["text"])
+
+    def test_eval_and_policy(self):
+        tab, _ = self.open("blank.html")
+        self.assertEqual(self.eval(tab, "Promise.resolve(6 * 7)"), 42)
+        e = self.fails("cdp_error", "page.eval", tab=tab, expression="nope()")
+        self.assertTrue(e.data["untrusted"])
+        self.fails("blocked_site", "page.navigate", tab=tab, url="http://blocked.localhost/")
+        r = self.c.call("page.navigate", tab=tab, url=self.b.url("form.html"))
+        self.assertEqual(r["title"], "Form")
+        self.assertEqual(r["observation"]["kind"], "full")
+        r = self.c.call("page.navigate", tab=tab, action="reload")
+        self.assertEqual(r["observation"]["kind"], "full")
+        self.fails("bad_request", "page.navigate", tab=tab, action="sideways")
+        other = self.b.new_connection("other")
+        with self.assertRaises(abu_client.AbuError) as cm:
+            other.call("page.snapshot", tab=tab)
+        self.assertEqual(cm.exception.code, "not_held")
+        other.close()
+
+
+class SameProcessFrames(unittest.TestCase):
+    def test_blocked_same_process_frame_is_not_read(self):
+        # Without site isolation the localhost frames share the page's process: the blocked one must still
+        # not be read, and the allowed one is read like a same-origin frame.
+        with Browser(config='block = ["blocked.localhost"]\n', args=("--disable-site-isolation-trials",)) as b:
+            tab = b.c.call("tabs.open", url=b.url("frames.html"))["tab"]
+            end = time.monotonic() + 10
+            while True:
+                text = b.c.call("page.snapshot", tab=tab)["snapshot"]
+                if text.count("Inner button") == 2 or time.monotonic() > end:
+                    break
+                time.sleep(0.2)
+            port = b.server.server_address[1]
+            lines = text.splitlines()
+            self.assertIn(f'- iframe "http://localhost:{port}"', lines)
+            self.assertIn(f'- iframe "http://blocked.localhost:{port}" [blocked]', lines)
+            self.assertEqual(text.count("Inner button"), 2, text)            # the same-origin and localhost frames
+
+
+if __name__ == "__main__":
+    unittest.main()

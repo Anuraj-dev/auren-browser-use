@@ -1,0 +1,21 @@
+<!doctype html>
+<title>Form</title>
+<h1>Compose</h1>
+<form role=search action="/search" onsubmit="event.preventDefault()"><input type=search name=q aria-label="Search mail"></form>
+<form id=compose onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + msg.value">
+  <input id=to aria-label="To">
+  <input id=msg aria-label="Message">
+  <button>Send</button>
+</form>
+<p id=sent></p>
+<form onsubmit="event.preventDefault(); shouted.textContent = 'Shouted'">
+  <input aria-label="Shouty" oninput="this.value = this.value.toUpperCase()">
+  <button>Shout</button>
+</form>
+<p id=shouted></p>
+<input type=password aria-label="Password">
+<input type=password aria-label="PIN" oninput="this.value = this.value.slice(0, 4)">
+<input aria-label="Single line">
+<textarea aria-label="Notes"></textarea>
+<div id=chat><div contenteditable role=textbox aria-label="Chat message"></div><button>Post</button></div>
+<div id=two><input aria-label="First"><input aria-label="Second"><button>Go</button></div>

@@ -8,8 +8,8 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 |---|---|---|
 | M0 | Research, architecture, protocol (Codex xhigh on the design) | done |
 | M1 | `abu host`, socket broker, identity | done: 11 unit + 12 integration tests pass; Codex findings handled |
-| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built; e2e tabs/ownership/events test passes in throwaway Chromium; app-window e2e comes with M3 |
-| M3 | Actions, snapshot and diff, read-back checks | delegated (Opus, high), running |
+| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built and e2e-tested (incl. headed app window); Codex review pending |
+| M3 | Actions, snapshot and diff, read-back checks | built (Opus subagent), verified by me: 16 e2e tests pass; Codex review pending |
 | M4 | CLI and MCP | |
 | M5 | TUI setup and status | |
 | M6 | Python client, docs/auren-migration.md | |
@@ -75,30 +75,13 @@ Deferred or skipped:
   parsed from either form, shortened at spaces until it names a real folder (`identity::user_data_dir_flag`).
 - With `--load-extension`, "Allow access to file URLs" reads as on; a Load-unpacked install starts with it off.
 
+## Known gaps after M3 (from the implementer, checked)
+
+- Refs surviving a real service-worker restart isn't tested (the harness can't restart the worker without reloading the extension).
+- The clickable pass finds `cursor: pointer` and `onclick` only; `addEventListener` handlers without a pointer cursor are missed.
+- No modal scoping in snapshots.
+- Isolated-world handles are never pruned (small).
+
 ## Next step
 
-Handle Codex's M1 findings; verify the M3 agent's work (build, e2e) when it reports; then Codex M2+M3 review.
-
-### M1 review (high), 18 findings
-
-Fixed:
-- #1 host-only methods (`policy.set`, `identity.probe`, `ping`) refused on the socket (`unknown_method`).
-- #2 URL parsing: the Rust pre-check is gone; site lists are enforced only in the extension with the browser's own WHATWG parser. Pattern normalization in the extension still to do (after M3 lands).
-- #3 connections counted at accept (silent ones too); 10 s hello deadline.
-- #4 per-client byte budget (64 MiB queued) as well as 256 messages; event payloads serialized once and shared.
-- #5 a client's pending entries and writer are cleaned up when it goes.
-- #6 sidecar temp file created exclusively with O_NOFOLLOW; lock file opened O_NOFOLLOW|O_NONBLOCK and must be a plain file; socket folder must be 0700 or it's refused.
-- #8 page events need a session; only `download.*` events are broadcast; documented on the host↔extension hop.
-- #9 relative `--user-data-dir` resolved against the browser's cwd; `CHROME_USER_DATA_DIR` and `CHROME_CONFIG_HOME` honoured; default path canonicalized.
-- #11 startup watchdog (15 s); policy.set now happens before the lock and socket, so nothing is published until the extension has answered.
-- #12 a failed write to the extension stops the host (and cleans up).
-- #13 every reply goes through one bounded path; overflow disconnects.
-- #14 empty or malformed site patterns are config errors.
-- #15 `applied: "no"` on every host-side refusal of an acting method, including `no_hello`.
-- #16 socket and sidecar removed by a guard on startup errors.
-- #17 socket line cap (1 MiB) and the envelope limit documented separately.
-- #18 a truncated frame header is an error, not a clean EOF.
-
-Skipped:
-- #7 upload check/use race by another uid: outside the trust boundary (ADR 0009); upload folders are the user's own.
-- #10 slug collisions (`Profile 2` vs `profile-2`): Chrome names profile folders itself (`Default`, `Profile N`), so these can't occur in practice.
+Codex review of M2+M3 (high); then M4 (CLI and MCP).

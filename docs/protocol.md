@@ -116,7 +116,8 @@ that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 `{url, title, observation, untrusted: true}`.
 
 **`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000}` →
-`{url, title, snapshot, revision, refs, truncated, untrusted: true}`. Becomes the session's baseline for diffs.
+`{url, title, snapshot, revision, refs, truncated, untrusted: true}`. `refs` maps each ref shown to
+`{role, name}`. Becomes the session's baseline for diffs.
 
 Snapshot text, one node per line, indented by depth; names and values are JSON strings:
 
@@ -128,8 +129,12 @@ Snapshot text, one node per line, indented by depth; names and values are JSON s
 - link "Next page" [ref=e9] → "/page/2"
 - checkbox "Remember me" [ref=e11] [checked]
 - iframe "https://pay.example" [cross-site, not read]
+- clickable "Open thread" [ref=e15]
 - text: "Showing 1–50 of 1,204"
 ```
+
+`clickable` is an element with no role that handles clicks (`cursor: pointer`, `onclick`); a contenteditable
+with no role shows as `textbox`. Same-origin links show their path, others the full URL.
 
 **`page.inspect`** `{tab, ref}` → `{role, name, editable, search, value?, form?, untrusted: true}`.
 `search`: a search box (Enter only searches). `value` is absent for password fields. `form`: an opaque id of the
@@ -140,7 +145,8 @@ element's form or composer box, equal for elements that belong together (the `sa
 the image (in the extension, never in the page).
 
 **`page.eval`** `{tab, expression}` → `{value, untrusted: true}`. Main world, `returnByValue`,
-`awaitPromise`. For trusted code only; not offered over MCP.
+`awaitPromise`; an exception is `cdp_error` with details in `error.data`. For trusted code only; not offered
+over MCP.
 
 ### Input
 
@@ -150,16 +156,19 @@ Every input method takes an optional `expect` (all parts optional, checked right
 {"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
 ```
 
-and returns `{…, observation}`. An observation is
+and returns `{…, observation, untrusted: true}`. An observation is
 `{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
-against (`null` for `full`).
+against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
+diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
+couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
 
 **`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], expect?, expect_download?: false}`
-→ `{delivered: true, download?, observation}`. `delivered`: the press and release reached the element.
+→ `{delivered, download?, observation}`. `delivered`: the press and release reached the element.
 `expect_download: true` waits up to 60 s for a download that starts during the click and returns
 `{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
 `attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
-page, else `"unknown"` (with every candidate listed).
+page, else `"unknown"` (with every candidate in `candidates`). `download` is `null` if none started within
+60 s, so such a click can take ~75 s: clients' timeouts must allow for it.
 Trusted callers may also pass `{tab, x, y}` or `strategy: "script"` (not over MCP).
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
@@ -171,12 +180,13 @@ holds something else (`value` says what, except for passwords); `unchecked` it c
 presses Enter once in that field, only if `check` is `ok`.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
-`"Control+A"`, `"Shift+Tab"`. With `ref`, the keys go only if focus is in that field (`not_focused`).
+`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
 
 **`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved, observation}`. Mouse-wheel
 events over the page (or over `ref`'s scrollable box), `amount` viewports.
 
-**`input.select`** `{tab, ref, values: [..], expect?}` → `{selected: [..], observation}`.
+**`input.select`** `{tab, ref, values: [..], expect?}` → `{selected: [..], observation}`. Values match an
+option's value or its label; `selected` lists labels; no match is `bad_request` (`applied: "no"`).
 
 **`input.hover`** `{tab, ref}` → `{observation}`.
 

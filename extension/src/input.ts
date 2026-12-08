@@ -1,0 +1,480 @@
+/**
+ * Real input through chrome.debugger (docs/architecture.md, Input): click with aiming and a watch on the
+ * trusted events, type with read-back, keys, wheel, selects, hover and file inputs. Every method runs inside
+ * the tab's queue (page.ts) and returns an observation.
+ */
+import { AbuError, acting, fail } from "./errors";
+import { cdp, chooser, dropChooser } from "./debugger";
+import * as el from "./element";
+import { observe, settle, watch, type Watch } from "./observe";
+import { allows } from "./policy";
+
+type P = Record<string, any>;
+
+/** Sends one input event; false when a dialog opened before it was handled (the page is blocked). */
+async function dispatch(tab: number, method: string, params: object): Promise<boolean> {
+  return (await el.orDialog(tab, cdp(tab, method, params))) !== el.DIALOG;
+}
+
+async function finish<T extends object>(tab: number, session: string, w: Watch, result: T, expectNav = false) {
+  const settled = await settle(tab, w, expectNav);
+  return { ...result, observation: await observe(session, tab, settled), untrusted: true };
+}
+
+const MODIFIERS: Record<string, [number, string, string, number]> = {
+  Alt: [1, "Alt", "AltLeft", 18], Option: [1, "Alt", "AltLeft", 18],
+  Control: [2, "Control", "ControlLeft", 17], Ctrl: [2, "Control", "ControlLeft", 17],
+  Meta: [4, "Meta", "MetaLeft", 91], Cmd: [4, "Meta", "MetaLeft", 91], Command: [4, "Meta", "MetaLeft", 91],
+  Shift: [8, "Shift", "ShiftLeft", 16],
+};
+
+function modifierBits(list: unknown): number {
+  if (list === undefined) return 0;
+  if (!Array.isArray(list)) fail("bad_request", "modifiers must be a list like [\"Shift\"]");
+  return (list as unknown[]).reduce<number>((bits, m) => bits | (MODIFIERS[String(m)]?.[0] ?? fail("bad_request", "unknown modifier")), 0);
+}
+
+// --- click -------------------------------------------------------------------------------------------
+
+const WATCH = `function() {
+  const el = this, st = {down: false, up: false, click: false, blocked: false};
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu'];
+  const on = e => {
+    if (!e.isTrusted) return;
+    if (!e.composedPath().includes(el)) { e.preventDefault(); e.stopImmediatePropagation(); st.blocked = true; return; }
+    if (e.type === 'mousedown') st.down = true;
+    else if (e.type === 'mouseup') st.up = true;
+    else if (e.type === 'click' || e.type === 'auxclick') st.click = true;
+  };
+  types.forEach(t => addEventListener(t, on, true));
+  st.off = () => types.forEach(t => removeEventListener(t, on, true));
+  setTimeout(st.off, 3000);
+  return st;
+}`;
+
+/**
+ * A real click at (x, y) on the target, watched from the isolated world: trusted presses that land anywhere
+ * else in the meantime are stopped. "dialog" when a dialog opened during it.
+ */
+async function pressAt(tab: number, t: el.Target, x: number, y: number, sent: () => void, o: { button?: string; count?: number; modifiers?: number } = {}): Promise<boolean | "dialog"> {
+  const button = o.button ?? "left";
+  const bit = ({ left: 1, right: 2, middle: 4 } as Record<string, number>)[button] ?? fail("bad_request", "button must be left, right or middle");
+  const count = o.count ?? 1;
+  if (!Number.isInteger(count) || count < 1 || count > 3) fail("bad_request", "count must be 1, 2 or 3");
+  const modifiers = o.modifiers ?? 0;
+  const st = await el.callOn(tab, t, WATCH, [], false);
+  sent();
+  if (!(await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers }))) return "dialog";
+  for (let c = 1; c <= count; c++) {
+    const ev = { x, y, button, clickCount: c, modifiers };
+    if (!(await dispatch(tab, "Input.dispatchMouseEvent", { ...ev, type: "mousePressed", buttons: bit }))) {
+      void cdp(tab, "Input.dispatchMouseEvent", { ...ev, type: "mouseReleased", buttons: 0 }).catch(() => {}); // never leave it pressed
+      return "dialog";
+    }
+    if (!(await dispatch(tab, "Input.dispatchMouseEvent", { ...ev, type: "mouseReleased", buttons: 0 }))) return "dialog";
+  }
+  const r = await el.orDialog(tab, cdp(tab, "Runtime.callFunctionOn", {
+    objectId: st.objectId, returnByValue: true,
+    functionDeclaration: "function() { this.off(); return {down: this.down, up: this.up, click: this.click, blocked: this.blocked}; }",
+  }).catch(() => null));
+  if (r === el.DIALOG) return "dialog";
+  const seen = (r as any)?.result?.value;
+  if (!seen) return true; // the document went away under the click: it navigated
+  if (!seen.down && !seen.click && seen.blocked) fail("not_hit", "the press landed on something else (it moved or got covered)", "unknown");
+  return seen.click || seen.down;
+}
+
+/** The element at a viewport point, as a target (trusted coordinate clicks). */
+async function targetAt(tab: number, x: number, y: number, fs: Map<string, el.Frame>): Promise<el.Target> {
+  const vp = (await el.send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
+  const hit = await el.send(tab, "DOM.getNodeForLocation", { x: Math.round(x + vp.pageX), y: Math.round(y + vp.pageY), includeUserAgentShadowDOM: false })
+    .catch(() => fail("not_hit", "there's nothing at that point", "no"));
+  const f = fs.get(hit.frameId) ?? fail("not_hit", "that point is in a frame abu can't act in", "no");
+  if (!el.frameAllowed(f, fs)) fail("blocked_site", "the frame at that point is blocked by the site lists");
+  return { ref: "", frameId: f.id, loaderId: f.loaderId, backendNodeId: hit.backendNodeId, role: "", name: "", shown: "", frame: f };
+}
+
+function armDownloads() {
+  const seen: chrome.downloads.DownloadItem[] = [];
+  const on = (d: chrome.downloads.DownloadItem) => void seen.push(d);
+  chrome.downloads.onCreated.addListener(on);
+  return { seen, stop: () => chrome.downloads.onCreated.removeListener(on) };
+}
+
+/** The download the click started, if one started within 60 s, and how sure abu is that it was this tab's. */
+async function awaitDownload(arm: ReturnType<typeof armDownloads>, page: string) {
+  const end = Date.now() + 60_000;
+  while (!arm.seen.length && Date.now() < end) await el.sleep(100);
+  if (arm.seen.length) await el.sleep(1000); // others that started in the same moment
+  arm.stop();
+  if (!arm.seen.length) return null;
+  const get = async (id: number) => (await chrome.downloads.search({ id }))[0];
+  let first = (await get(arm.seen[0].id)) ?? arm.seen[0];
+  while (!first.filename && first.state === "in_progress" && Date.now() < end) {
+    await el.sleep(200);
+    first = (await get(first.id)) ?? first;
+  }
+  const likely = arm.seen.length === 1 && first.referrer === page;
+  const out: Record<string, unknown> = { id: first.id, path: first.filename, state: first.state, attribution: likely ? "likely" : "unknown" };
+  if (!likely) out.candidates = arm.seen.map((d) => ({ id: d.id, url: d.finalUrl || d.url, referrer: d.referrer }));
+  return out;
+}
+
+export function click(tab: number, session: string, p: P) {
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const byPoint = p.ref === undefined && typeof p.x === "number" && typeof p.y === "number";
+    const t = byPoint ? await targetAt(tab, p.x, p.y, fs) : await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, byPoint ? null : t, fs);
+    const opts = { button: p.button, count: p.count, modifiers: modifierBits(p.modifiers) };
+    const page = (await chrome.tabs.get(tab)).url ?? "";
+    const w = await watch(tab);
+    const arm = p.expect_download ? armDownloads() : null;
+    try {
+      let delivered: boolean | "dialog";
+      if (p.strategy === "script") {
+        sent();
+        delivered = await el.callOn(tab, t, "function() { this.click(); return true; }");
+      } else if (p.strategy !== undefined) {
+        return fail("bad_request", "strategy must be \"script\" or left out");
+      } else {
+        const pt = byPoint ? { x: p.x, y: p.y } : await el.aim(tab, t);
+        delivered = await pressAt(tab, t, pt.x, pt.y, sent, opts);
+      }
+      const result: Record<string, unknown> = { delivered: delivered !== false };
+      if (arm) {
+        result.download = await awaitDownload(arm, page);
+      }
+      return finish(tab, session, w, result);
+    } finally {
+      arm?.stop();
+      w.stop();
+    }
+  });
+}
+
+// --- keys --------------------------------------------------------------------------------------------
+
+const NAMED: Record<string, [string, string, number, string?]> = {
+  Enter: ["Enter", "Enter", 13, "\r"], Tab: ["Tab", "Tab", 9], Escape: ["Escape", "Escape", 27], Esc: ["Escape", "Escape", 27],
+  Backspace: ["Backspace", "Backspace", 8], Delete: ["Delete", "Delete", 46], Insert: ["Insert", "Insert", 45],
+  ArrowUp: ["ArrowUp", "ArrowUp", 38], ArrowDown: ["ArrowDown", "ArrowDown", 40], ArrowLeft: ["ArrowLeft", "ArrowLeft", 37],
+  ArrowRight: ["ArrowRight", "ArrowRight", 39], Home: ["Home", "Home", 36], End: ["End", "End", 35],
+  PageUp: ["PageUp", "PageUp", 33], PageDown: ["PageDown", "PageDown", 34], Space: [" ", "Space", 32, " "],
+};
+
+interface Key { key: string; code: string; vk: number; text?: string; modifiers: number; commands?: string[] }
+
+export function parseKeys(keys: unknown): Key {
+  if (typeof keys !== "string" || !keys) return fail("bad_request", "keys must be a string like \"Enter\" or \"Control+A\"");
+  const parts = keys.endsWith("++") ? [...keys.slice(0, -2).split("+"), "+"] : keys.split("+");
+  const name = parts.pop()!;
+  const modifiers = modifierBits(parts.filter(Boolean));
+  let k: Key;
+  if (NAMED[name]) {
+    const [key, code, vk, text] = NAMED[name];
+    k = { key, code, vk, text, modifiers };
+  } else if (/^F([1-9]|1[0-2])$/.test(name)) {
+    k = { key: name, code: name, vk: 111 + Number(name.slice(1)), modifiers };
+  } else if ([...name].length === 1) {
+    const up = name.toUpperCase();
+    const letter = /^[a-z]$/i.test(name), digit = /^[0-9]$/.test(name);
+    const ch = letter && modifiers & 8 ? up : letter ? name.toLowerCase() : name;
+    k = { key: ch, code: letter ? `Key${up}` : digit ? `Digit${name}` : "", vk: letter || digit ? up.charCodeAt(0) : 0, text: ch, modifiers };
+  } else return fail("bad_request", "unknown key in keys");
+  if (modifiers & 7) delete k.text; // with Control, Alt or Meta held a key types nothing
+  if (k.code === "KeyA" && modifiers & 6) k.commands = ["selectAll"]; // what makes it work on a Mac too
+  return k;
+}
+
+/** Presses and releases a key combination; false when a dialog opened midway. */
+async function pressKey(tab: number, k: Key): Promise<boolean> {
+  const mods = Object.values(MODIFIERS).filter(([bit], i, all) => k.modifiers & bit && all.findIndex(([b]) => b === bit) === i);
+  let held = 0;
+  const ev = (type: string, key: string, code: string, vk: number, extra: object = {}) =>
+    dispatch(tab, "Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: vk, modifiers: held, ...extra });
+  for (const [bit, key, code, vk] of mods) {
+    held |= bit;
+    if (!(await ev("rawKeyDown", key, code, vk))) return false;
+  }
+  const extra: Record<string, unknown> = k.text ? { text: k.text, unmodifiedText: k.text } : {};
+  if (k.commands) extra.commands = k.commands;
+  if (!(await ev(k.text ? "keyDown" : "rawKeyDown", k.key, k.code, k.vk, extra))) return false;
+  if (!(await ev("keyUp", k.key, k.code, k.vk))) return false;
+  for (const [bit, key, code, vk] of mods.reverse()) {
+    held &= ~bit;
+    if (!(await ev("keyUp", key, code, vk))) return false;
+  }
+  return true;
+}
+
+const FOCUSED_IN = "function() { const a = deepActive(); return !!a && within(this, a); }";
+
+/** For keys without a ref: the focused frame must be one abu may act in. */
+async function checkFocusedFrame(tab: number, fs: Map<string, el.Frame>) {
+  const r = await el.inFrame(tab, el.mainFrame(fs), `function() {
+    let a = document.activeElement;
+    while (a && (a.tagName === 'IFRAME' || a.tagName === 'FRAME')) {
+      let inner = null;
+      try { inner = a.contentDocument; } catch (e) {}
+      if (!inner) return a;
+      a = inner.activeElement;
+    }
+    return null;
+  }`, false);
+  if (!r?.objectId) return; // focus is in the top document or a same-origin frame: the tab's URL was checked
+  const n = (await el.send(tab, "DOM.describeNode", { objectId: r.objectId })).node;
+  const f = n.frameId ? fs.get(n.frameId) : undefined;
+  const attrs: string[] = n.attributes ?? [];
+  const at = attrs.findIndex((a, i) => i % 2 === 0 && a === "src");
+  const src = at >= 0 ? attrs[at + 1] : "";
+  let url = "";
+  try {
+    url = new URL(src, el.mainFrame(fs).url).href;
+  } catch {}
+  if (f ? !el.frameAllowed(f, fs) : !allows(url)) fail("blocked_site", "the focused frame is blocked by the site lists");
+}
+
+export function press(tab: number, session: string, p: P) {
+  const k = parseKeys(p.keys);
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    let t: el.Target | null = null;
+    if (p.ref !== undefined) {
+      t = await el.resolve(tab, p.ref, fs);
+      if (!(await el.callOn(tab, t, FOCUSED_IN))) fail("not_focused", "the focus isn't in that field", "no");
+    } else await checkFocusedFrame(tab, fs);
+    await el.checkExpect(tab, p.expect, t, fs);
+    const w = await watch(tab);
+    sent();
+    await pressKey(tab, k);
+    return finish(tab, session, w, {});
+  });
+}
+
+// --- type ----------------------------------------------------------------------------------------------
+
+const PREP = `function() {
+  const b = box(this);
+  globalThis.__abuBefore = deepActive();
+  if (!b || !(plain(b) || b.isContentEditable)) return {kind: null};
+  return {kind: plain(b) ? 'plain' : 'rich', password: b.tagName === 'INPUT' && b.type === 'password', before: read(b)};
+}`;
+
+// 'in': focus is in the field. 'elsewhere': our click moved it into another editor (Google Docs types into a
+// hidden frame): typing goes there, unchecked. 'out': neither; with force, focus() it first.
+const FOCUS = `function(force) {
+  const b = box(this);
+  if (!b) return 'out';
+  const inside = () => { const a = deepActive(); return !!a && within(b, a); };
+  if (inside()) return 'in';
+  const a = deepActive();
+  if (!force && a && a !== document.body && a !== globalThis.__abuBefore
+      && (a.tagName === 'IFRAME' || a.isContentEditable || a.getAttribute('role') === 'textbox')) return 'elsewhere';
+  if (force) b.focus();
+  return inside() ? 'in' : 'out';
+}`;
+
+// After select-all: a plain field that didn't select everything is selected by script. Appending: caret to the end.
+const CARET = `function(replace) {
+  const b = box(this);
+  if (plain(b)) {
+    try {
+      if (replace && !(b.selectionStart === 0 && b.selectionEnd === b.value.length)) b.select();
+      if (!replace) b.setSelectionRange(b.value.length, b.value.length);
+    } catch (e) { if (replace) b.select(); }
+    return;
+  }
+  if (replace) return;
+  const r = document.createRange(); r.selectNodeContents(b); r.collapse(false);
+  const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+}`;
+
+// ok: holds the text. lines: holds it with its line breaks joined. differs: holds something else.
+const CHECK = `function(text, replace, before) {
+  const b = box(this);
+  const got = b ? read(b) : null;
+  if (got === null) return {r: 'unchecked'};
+  const want = replace ? text : before + text;
+  if (got === want || canon(got) === canon(want)) {
+    if (plain(b)) b.dispatchEvent(new Event('change', {bubbles: true}));     // as a person leaving the field would
+    return {r: 'ok'};
+  }
+  const joined = s => canon(s).replace(/\\n/g, ' ');
+  if (joined(got) === joined(want) || canon(got) === canon(want).replace(/\\n/g, '')) return {r: 'lines'};
+  return {r: 'differs', now: got, same: got === before};
+}`;
+
+export function type(tab: number, session: string, p: P) {
+  if (typeof p.text !== "string") fail("bad_request", "input.type needs text");
+  const text: string = p.text, replace = p.replace !== false, submit = p.submit === true;
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const t = await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, t, fs);
+    const prep = await el.callOn<{ kind: "plain" | "rich" | null; password: boolean; before: string }>(tab, t, PREP);
+    if (!prep.kind) fail("bad_request", "that element isn't a text field");
+    const w = await watch(tab);
+    const unchecked = () => finish(tab, session, w, { check: "unchecked" });
+
+    let clicked: boolean | "dialog" = false;
+    try {
+      const pt = await el.aim(tab, t);
+      clicked = await pressAt(tab, t, pt.x, pt.y, sent);
+    } catch (e) {
+      if (!(e instanceof AbuError) || e.code !== "not_hit") throw e;
+    }
+    if (clicked === "dialog") return unchecked();
+    let focus = await el.callOn<string>(tab, t, FOCUS, [false]);
+    if (focus === "out") {
+      await el.send(tab, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+      focus = await el.callOn<string>(tab, t, FOCUS, [true]);
+    }
+    if (focus === "out") fail("not_focused", "couldn't put the focus in that field");
+    sent();
+
+    const selectAll = parseKeys("Control+A");
+    const fill = async (how: "insert" | "exec") => {
+      if (focus === "in" && replace && !(await pressKey(tab, selectAll))) return false;
+      if (focus === "in") await el.callOn(tab, t, CARET, [replace]);
+      if (how === "insert") return dispatch(tab, "Input.insertText", { text });
+      await el.callOn(tab, t, "function(text) { document.execCommand('insertText', false, text); }", [text]);
+      return true;
+    };
+    if (!(await fill("insert"))) return unchecked();
+    if (focus === "elsewhere") return unchecked();
+    let got = await el.callOn<{ r: string; now?: string; same?: boolean }>(tab, t, CHECK, [text, replace, prep.before]);
+    if (got.r === "differs" && got.same && prep.kind === "rich") {
+      // Nothing went in: the editor ignores insertText. Its own insert command, once, over what's there again.
+      if (!(await fill("exec"))) return unchecked();
+      got = await el.callOn(tab, t, CHECK, [text, replace, prep.before]);
+    }
+    const result: Record<string, unknown> = { check: got.r };
+    if (got.r === "differs" && !prep.password) result.value = got.now!.slice(0, 4000);
+    if (submit && got.r === "ok") {
+      if ((await el.callOn<string>(tab, t, FOCUS, [true])) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
+      await pressKey(tab, parseKeys("Enter"));
+    }
+    return finish(tab, session, w, result);
+  });
+}
+
+// --- scroll, select, hover, files ------------------------------------------------------------------------
+
+const OFFSETS = `function() {
+  let s = scrollX + scrollY;
+  for (let n = this; n; n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null) s += n.scrollTop + n.scrollLeft;
+  return s;
+}`;
+
+export function scroll(tab: number, session: string, p: P) {
+  if (p.direction !== "down" && p.direction !== "up") fail("bad_request", "direction must be \"down\" or \"up\"");
+  const amount = p.amount ?? 0.9;
+  if (typeof amount !== "number" || !(amount > 0 && amount <= 10)) fail("bad_request", "amount must be a number of viewports, above 0 and at most 10");
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const main = el.mainFrame(fs);
+    let x: number, y: number, h: number;
+    let offsets: () => Promise<number>;
+    const t = p.ref !== undefined ? await el.resolve(tab, p.ref, fs) : null;
+    await el.checkExpect(tab, p.expect, t, fs);
+    if (t) {
+      ({ x, y, h } = await el.aim(tab, t));
+      offsets = () => el.callOn<number>(tab, t, OFFSETS);
+    } else {
+      const vp = (await el.send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
+      [x, y, h] = [vp.clientWidth / 2, vp.clientHeight / 2, vp.clientHeight];
+      offsets = () => el.inFrame<number>(tab, main, `function() {
+        const e = document.elementFromPoint(${x}, ${y}) || document.documentElement;
+        return (${OFFSETS}).call(e);
+      }`);
+    }
+    const before = await offsets();
+    const w = await watch(tab);
+    sent();
+    await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: Math.round((p.direction === "down" ? 1 : -1) * amount * h) });
+    const settled = await settle(tab, w);
+    // Wheel scrolling is animated: read until the offsets hold still for 200 ms (at most 2 s).
+    let after = await offsets().catch(() => NaN);
+    for (let still = 0, i = 0; still < 2 && i < 20; i++) {
+      await el.sleep(100);
+      const now = await offsets().catch(() => NaN);
+      still = now === after ? still + 1 : 0;
+      after = now;
+    }
+    return { moved: after !== before, observation: await observe(session, tab, settled), untrusted: true };
+  });
+}
+
+const SELECT = `function(values) {
+  if (this.tagName !== 'SELECT') return {error: 'not_select'};
+  const opts = [...this.options], pick = [], missing = [];
+  for (const v of values) {
+    const o = opts.find(o => o.value === v) || opts.find(o => o.label.trim() === v.trim() || o.text.trim() === v.trim());
+    o ? pick.push(o) : missing.push(v);
+  }
+  if (missing.length) return {missing};
+  if (!this.multiple && pick.length !== 1) return {error: 'single'};
+  if (this.multiple) opts.forEach(o => { o.selected = pick.includes(o); });
+  else pick[0].selected = true;
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return {selected: [...this.selectedOptions].map(o => o.label)};
+}`;
+
+export function select(tab: number, session: string, p: P) {
+  if (!Array.isArray(p.values) || !p.values.every((v: unknown) => typeof v === "string")) fail("bad_request", "values must be a list of option values or labels");
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const t = await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, t, fs);
+    const w = await watch(tab);
+    sent();
+    const r = await el.callOn(tab, t, SELECT, [p.values]);
+    if (r.error === "not_select") fail("bad_request", "input.select works on <select> elements only", "no");
+    if (r.error === "single") fail("bad_request", "that select takes exactly one value", "no");
+    if (r.missing) fail("bad_request", "no option matches one of the values", "no", { missing: r.missing });
+    return finish(tab, session, w, { selected: r.selected });
+  });
+}
+
+export function hover(tab: number, session: string, p: P) {
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const t = await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, t, fs);
+    const { x, y } = await el.aim(tab, t);
+    const w = await watch(tab);
+    sent();
+    await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    return finish(tab, session, w, {});
+  });
+}
+
+export async function setFiles(tab: number, session: string, p: P) {
+  const paths: string[] = p.paths;
+  if (!Array.isArray(paths) || !paths.length || !paths.every((x) => typeof x === "string")) fail("bad_request", "files.set needs paths");
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) fail("upload_denied", "uploads need \"Allow access to file URLs\" turned on for the extension");
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    let node: number;
+    if (p.chooser !== undefined) {
+      const c = chooser(String(p.chooser), tab);
+      if (!c.multiple && paths.length > 1) fail("bad_request", "that file chooser takes one file");
+      const f = fs.get(c.frameId) ?? fail("stale_ref", "that file chooser isn't open any more");
+      if (!el.frameAllowed(f, fs)) fail("blocked_site", "the file chooser's frame is blocked by the site lists");
+      node = c.backendNodeId;
+    } else {
+      node = (await el.resolve(tab, p.ref, fs)).backendNodeId;
+    }
+    const w = await watch(tab);
+    await el.send(tab, "DOM.setFileInputFiles", { files: paths, backendNodeId: node }).catch((e) => {
+      w.stop();
+      if (e.code === "dialog_open") throw e;
+      fail(p.chooser !== undefined ? "stale_ref" : "bad_request", p.chooser !== undefined ? "that file chooser isn't open any more" : "that element isn't a file input");
+    });
+    sent();
+    if (p.chooser !== undefined) dropChooser(String(p.chooser));
+    return finish(tab, session, w, { files: paths.map((x) => x.split("/").pop()) });
+  });
+}

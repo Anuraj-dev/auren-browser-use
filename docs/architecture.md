@@ -165,6 +165,18 @@ Off-screen elements are scrolled into view first; still covered is `not_hit`. Ke
 field (`ref`): the press goes only if focus is in it. Typing uses `Input.insertText`, which sends no key
 events, so a newline in the text is never an Enter key (a page may still react to the input itself).
 
+What Chromium needed (found while building M3):
+- **Background tabs render at about one frame a second**, so wheel scrolls and input acknowledgements lag by
+  a second or more. Every acting call holds a tiny screencast (16×16) for its duration, which keeps the tab
+  rendering at full speed without bringing it to the front (scrolls land in ~50 ms).
+- `DOM.getNodeForLocation` takes document coordinates (viewport point plus scroll offset).
+- `Page.getFrameTree` leaves out cross-site frames, and a frame's AX tree doesn't include its child frames:
+  each same-process frame is read on its own and placed under its `<iframe>` (`DOM.getFrameOwner`).
+- The AX tree shows a password's value as bullets (its length): password fields are found in the DOM and
+  shown as `[password]`.
+- While a JavaScript dialog is open, CDP calls that run page script never return: page work stops waiting when
+  a dialog opens, and `dialog.answer` runs outside the tab's queue so it can unblock a stuck action.
+
 ## Events
 
 Each event has a per-host sequence number `seq`. A client that reconnects can't know what it missed: it

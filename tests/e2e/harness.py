@@ -40,8 +40,8 @@ class _Quiet(http.server.SimpleHTTPRequestHandler):
 
 
 class Browser:
-    def __init__(self, headed: bool = False, session: str = "e2e", config: str = ""):
-        self.headed, self.session, self.config = headed, session, config
+    def __init__(self, headed: bool = False, session: str = "e2e", config: str = "", args: tuple[str, ...] = ()):
+        self.headed, self.session, self.config, self.args = headed, session, config, args
         self.procs: list[subprocess.Popen] = []
 
     def __enter__(self) -> "Browser":
@@ -62,6 +62,9 @@ class Browser:
         for k in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"):
             if self.headed and k in os.environ:
                 self.env[k] = os.environ[k]
+        wayland = self.env.get("WAYLAND_DISPLAY", "")
+        if wayland and not wayland.startswith("/"):     # it's relative to the real XDG_RUNTIME_DIR, overridden below
+            self.env["WAYLAND_DISPLAY"] = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), wayland)
         (self.dir / "run").mkdir(mode=0o700)
         if self.config:
             (home / ".config/abu").mkdir(parents=True)
@@ -92,7 +95,7 @@ class Browser:
                "--password-store=basic", "--disable-background-networking"]
         if not self.headed:
             cmd.append("--headless=new")
-        p = subprocess.Popen(cmd + list(args), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        p = subprocess.Popen(cmd + list(self.args) + list(args), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         self.procs.append(p)
         return p

@@ -7,9 +7,9 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | | Milestone | State |
 |---|---|---|
 | M0 | Research, architecture, protocol (Codex xhigh on the design) | done |
-| M1 | `abu host`, socket broker, identity | identity + framing done (7 unit tests); host next |
-| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | |
-| M3 | Actions, snapshot and diff, read-back checks | |
+| M1 | `abu host`, socket broker, identity | built; 10 unit + 11 integration tests pass; Codex review running |
+| M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | built; e2e tabs/ownership/events test passes in throwaway Chromium; app-window e2e comes with M3 |
+| M3 | Actions, snapshot and diff, read-back checks | delegated (Opus, high), running |
 | M4 | CLI and MCP | |
 | M5 | TUI setup and status | |
 | M6 | Python client, docs/auren-migration.md | |
@@ -69,13 +69,12 @@ Deferred or skipped:
 - #4 operation ids with duplicate suppression: skipped; the `applied` outcome plus "never auto-retry" covers Auren, which retries nothing that acted.
 - #28 drop the TUI: skipped, it's a Phase 1 must-have. MCP stays hand-rolled but pinned to one protocol revision with tests.
 
+## Findings while building
+
+- Chromium rewrites its process title: `/proc/<pid>/cmdline` is one space-joined string, so `--user-data-dir` is
+  parsed from either form, shortened at spaces until it names a real folder (`identity::user_data_dir_flag`).
+- With `--load-extension`, "Allow access to file URLs" reads as on; a Load-unpacked install starts with it off.
+
 ## Next step
 
-Build `abu host` (M1): socket folder checks, flock, probe with retries, relay, events, limits; tests with a fake extension over stdio.
-
-### M0 re-check (medium), 5 findings, all fixed in the docs
-- #7 frames: key presses check the focused frame; snapshots blank out blocked frames.
-- #23 downloads: `attribution: likely|unknown`, likely only with one candidate whose referrer is the tab's page.
-- turn.end vs a tab handed to another session: detach skips tabs another session now holds; detaching goes through the tab queue.
-- `replace: false`: caret moved to the end; the field must equal previous value + text.
-- `too_large` measured on the envelope the host sends to the extension.
+Handle Codex's M1 findings; verify the M3 agent's work (build, e2e) when it reports; then Codex M2+M3 review.

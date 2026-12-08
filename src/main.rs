@@ -1,3 +1,4 @@
-fn main() {
-    println!("Hello, world!");
-}
+mod identity;
+mod proto;
+
+fn main() {}

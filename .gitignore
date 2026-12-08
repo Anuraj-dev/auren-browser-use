@@ -1,0 +1,10 @@
+# build output
+/target/
+/extension/dist/
+/extension/node_modules/
+__pycache__/
+*.pyc
+.venv/
+
+# agent brief (local only)
+/PROMPT.md

@@ -10,14 +10,17 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Padding, Paragraph},
 };
+use std::cell::Cell;
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Narrower than this, the browser list sits above the details instead of beside them.
 const WIDE: u16 = 72;
+/// Lines a PgUp or PgDn moves the detail pane.
+const PAGE: usize = 5;
 const NOTE_FOR: Duration = Duration::from_secs(8);
 
 pub fn run() -> io::Result<()> {
@@ -83,7 +86,7 @@ enum Tone {
 
 enum Overlay {
     Help,
-    Steps { browser: &'static str, lines: Vec<String> },
+    Steps { browser: String, lines: Vec<String>, reload: Option<String> },
 }
 
 pub struct App {
@@ -91,14 +94,17 @@ pub struct App {
     sel: usize,
     overlay: Option<Overlay>,
     note: Option<(Tone, String, Instant)>,
-    /// Waiting for y: replace another program's host entry.
-    confirm: bool,
-    me: PathBuf,
+    /// Waiting for y: replace this host entry, which was in this state when we asked.
+    confirm: Option<(PathBuf, Manifest)>,
+    /// How far the detail pane is scrolled, and the furthest it can go (known after drawing).
+    scroll: usize,
+    max_scroll: Cell<usize>,
+    me: Result<PathBuf, String>,
 }
 
 impl App {
     pub fn new() -> App {
-        App { scan: None, sel: 0, overlay: None, note: None, confirm: false, me: setup::this_binary() }
+        App { scan: None, sel: 0, overlay: None, note: None, confirm: None, scroll: 0, max_scroll: Cell::new(0), me: setup::this_binary() }
     }
 
     /// True when the screen changes.
@@ -109,7 +115,7 @@ impl App {
     }
 
     fn expire_note(&mut self) -> bool {
-        let old = self.note.as_ref().is_some_and(|n| n.2.elapsed() > NOTE_FOR) && !self.confirm;
+        let old = self.note.as_ref().is_some_and(|n| n.2.elapsed() > NOTE_FOR) && self.confirm.is_none();
         if old {
             self.note = None;
         }
@@ -133,10 +139,9 @@ impl App {
         if code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             return Flow::Quit;
         }
-        if self.confirm {
-            self.confirm = false;
+        if let Some((path, was)) = self.confirm.take() {
             self.note = None;
-            return if code == KeyCode::Char('y') { self.register(true) } else { Flow::Stay };
+            return if code == KeyCode::Char('y') { self.replace(&path, &was) } else { Flow::Stay };
         }
         if self.overlay.take().is_some() {
             return Flow::Stay;
@@ -144,10 +149,12 @@ impl App {
         let n = self.browsers().len();
         match code {
             KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.sel = (self.sel + 1).min(n - 1),
-            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.select((self.sel + 1).min(n - 1)),
+            KeyCode::Up | KeyCode::Char('k') => self.select(self.sel.saturating_sub(1)),
+            KeyCode::PageDown => self.scroll = (self.scroll + PAGE).min(self.max_scroll.get()),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(PAGE),
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
-            KeyCode::Char('r') => return self.register(false),
+            KeyCode::Char('r') => return self.register(),
             KeyCode::Char('e') => self.steps(),
             KeyCode::Char('o') => self.open(),
             _ => {}
@@ -155,32 +162,69 @@ impl App {
         Flow::Stay
     }
 
-    fn register(&mut self, force: bool) -> Flow {
+    fn select(&mut self, i: usize) {
+        if i != self.sel {
+            self.sel = i;
+            self.scroll = 0;
+        }
+    }
+
+    fn register(&mut self) -> Flow {
         let Some(b) = self.selected().cloned() else { return Flow::Stay };
         if let Some(why) = &b.unsupported {
             self.say(Tone::Warn, why.clone());
             return Flow::Stay;
         }
-        match setup::register(&b.manifest_path, &self.me, force) {
+        let me = match &self.me {
+            Ok(me) => me.clone(),
+            Err(e) => {
+                let e = format!("abu {e}: run abu from its installed path");
+                self.say(Tone::Bad, e);
+                return Flow::Stay;
+            }
+        };
+        match setup::register(&b.manifest_path, &me, false) {
             Ok(()) => {
                 self.say(Tone::Good, format!("Registered: {} can start abu now", b.name()));
                 return Flow::Rescan;
             }
-            Err(RegisterError::Foreign(p)) => {
-                self.confirm = true;
-                self.say(Tone::Warn, format!("Replace it with this abu? (y/n)  {} starts {p} today", b.name()));
+            Err(RegisterError::Foreign(m)) => {
+                self.say(Tone::Warn, format!("Replace it with this abu? (y/n)  {}", RegisterError::Foreign(m.clone())));
+                self.confirm = Some((b.manifest_path, m));
             }
             Err(e) => self.say(Tone::Bad, e.to_string()),
         }
         Flow::Stay
     }
 
+    /// The user said y: replace the host entry, if it is still what they were asked about.
+    fn replace(&mut self, path: &Path, was: &Manifest) -> Flow {
+        let Ok(me) = self.me.clone() else { return Flow::Stay };
+        if setup::manifest_state(path, &me) != *was {
+            self.say(Tone::Warn, "That host entry changed while you were deciding, so nothing was replaced. Press r to look again.");
+            return Flow::Stay;
+        }
+        match setup::register(path, &me, true) {
+            Ok(()) => {
+                self.say(Tone::Good, "Replaced: the browser starts this abu now");
+                Flow::Rescan
+            }
+            Err(e) => {
+                self.say(Tone::Bad, e.to_string());
+                Flow::Stay
+            }
+        }
+    }
+
     fn steps(&mut self) {
         let (Some(b), Some(s)) = (self.selected(), &self.scan) else { return };
-        let (name, dir) = (b.name(), s.ext_dir.clone());
+        let (title, dir, browser) = (b.title(), s.ext_dir.clone(), b.clone());
         match setup::unpack(&dir) {
-            Ok(_) => self.overlay = Some(Overlay::Steps { browser: name, lines: setup::load_steps(&dir) }),
-            Err(e) => self.say(Tone::Bad, format!("Can't unpack the extension to {}: {e}", setup::tilde(&dir))),
+            Ok(changed) => {
+                let reload = setup::reload_hint(changed, &[&browser]);
+                self.overlay = Some(Overlay::Steps { browser: title, lines: setup::load_steps(&dir), reload });
+            }
+            Err(e) => self.say(Tone::Bad, format!("Can't unpack the extension: {e}")),
         }
     }
 
@@ -325,9 +369,10 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(key_line(app, area.width)), keys);
     match &app.overlay {
         Some(Overlay::Help) => popup(f, area, "Keys", &help_lines()),
-        Some(Overlay::Steps { browser, lines }) => {
+        Some(Overlay::Steps { browser, lines, reload }) => {
             let mut body: Vec<String> = lines.iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
             body.push("Do this once in each profile you want agents to use.".into());
+            body.extend(reload.clone());
             popup(f, area, &format!("Load the extension in {browser}"), &body)
         }
         None => {}
@@ -352,12 +397,14 @@ fn header(app: &App, w: usize) -> Line<'static> {
 }
 
 fn key_line(app: &App, w: u16) -> Line<'static> {
-    let keys: &[(&str, &str)] = if app.confirm {
+    let keys: &[(&str, &str)] = if app.confirm.is_some() {
         &[("y", "replace"), ("n", "keep it")]
     } else if app.browsers().is_empty() && app.overlay.is_none() {
         &[("?", "help"), ("q", "quit")]
     } else if app.overlay.is_some() {
         &[("Esc", "close")]
+    } else if app.max_scroll.get() > 0 && w >= 78 {
+        &[("↑↓", "select"), ("PgUp/PgDn", "scroll"), ("r", "register"), ("e", "how to load"), ("o", "open"), ("?", "help"), ("q", "quit")]
     } else if w >= 78 {
         &[("↑↓", "select"), ("r", "register"), ("e", "how to load"), ("o", "open extensions page"), ("?", "help"), ("q", "quit")]
     } else {
@@ -385,7 +432,7 @@ fn draw_body(f: &mut Frame, app: &App, area: Rect) {
     let rows = |w: usize| -> Vec<Line<'static>> { list_lines(scan, sel, w) };
     let (list, detail) = if area.width >= WIDE {
         // Sized for the longest status word so the divider doesn't move when a status changes.
-        let want = scan.browsers.iter().map(|b| len(b.name())).max().unwrap_or(0) + 2 + 2 + len(Status::NeedsSetup.label());
+        let want = scan.browsers.iter().map(|b| len(&b.title())).max().unwrap_or(0) + 2 + 2 + len(Status::NeedsSetup.label());
         let lw = (want as u16 + 2).clamp(20, 32);
         let [l, d] = Layout::horizontal([Constraint::Length(lw), Constraint::Min(0)]).areas(area);
         let divider = Block::new().borders(Borders::RIGHT).border_style(dim());
@@ -402,7 +449,10 @@ fn draw_body(f: &mut Frame, app: &App, area: Rect) {
     let start = (sel + 1).saturating_sub(list.height as usize);
     f.render_widget(Paragraph::new(all.into_iter().skip(start).collect::<Vec<_>>()), list);
     let lines = detail_lines(scan, &scan.browsers[sel], detail.width as usize, detail.height as usize);
-    f.render_widget(Paragraph::new(lines), detail);
+    let max = lines.len().saturating_sub(detail.height as usize);
+    app.max_scroll.set(max);
+    let shown: Vec<_> = lines.into_iter().skip(app.scroll.min(max)).collect();
+    f.render_widget(Paragraph::new(shown), detail);
 }
 
 fn list_lines(scan: &Scan, sel: usize, w: usize) -> Vec<Line<'static>> {
@@ -413,7 +463,7 @@ fn list_lines(scan: &Scan, sel: usize, w: usize) -> Vec<Line<'static>> {
             let st = b.status(&scan.ext_dir);
             let word = st.label();
             let name_w = w.saturating_sub(2 + 2 + len(word));
-            let name = fit(b.name(), name_w.max(3));
+            let name = fit(&b.title(), name_w.max(3));
             let pad = w.saturating_sub(2 + len(&name) + len(word) + 1);
             let name_style = if i == sel { bold() } else { Style::new() };
             Line::from(vec![
@@ -434,10 +484,9 @@ fn manifest_style(m: &Manifest) -> Style {
     }
 }
 
-/// The selected browser's page: what it is, its profiles, and what to do. Profiles give way to fixes when
-/// the pane is short.
+/// The selected browser's page: what it is, what to do, then its profiles. All of it; the pane scrolls.
 fn detail_lines(scan: &Scan, b: &BrowserState, w: usize, h: usize) -> Vec<Line<'static>> {
-    let title = vec![Line::styled(b.name(), bold())];
+    let title = vec![Line::styled(b.title(), bold())];
 
     let mut facts = vec![Line::from(vec![
         Span::styled(format!("{:<13}", "Data folder"), dim()),
@@ -448,9 +497,7 @@ fn detail_lines(scan: &Scan, b: &BrowserState, w: usize, h: usize) -> Vec<Line<'
     }
 
     let mut problems = b.problems(&scan.ext_dir);
-    if b.unsupported.is_none() {
-        problems.extend(scan.general_problems());
-    }
+    problems.extend(scan.general_problems().into_iter().filter(|p| b.unsupported.is_none() || p.level == Level::Error));
     let mut todo = vec![];
     if problems.is_empty() {
         todo.push(Line::styled("All set: nothing to fix.", color(Color::Green)));
@@ -480,30 +527,17 @@ fn detail_lines(scan: &Scan, b: &BrowserState, w: usize, h: usize) -> Vec<Line<'
             profiles.push(Line::styled(format!("Start {} once and its profiles show up here.", b.name()), dim()));
         }
     }
-    let rows: Vec<Line<'static>> = b.profiles.iter().map(|p| profile_row(p, w)).collect();
+    profiles.extend(b.profiles.iter().map(|p| profile_row(p, w)));
     let used = title.len() + facts.len() + profiles.len() + todo.len();
-    let gaps = if used + 3 + rows.len() <= h { 3 } else { 0 }; // blank lines between sections, when everything fits
-    let budget = h.saturating_sub(used + gaps).max(rows.len().min(3));
-    let shown: Vec<Line<'static>> = if rows.len() <= budget {
-        rows
-    } else {
-        let n = rows.len();
-        let keep = budget.saturating_sub(1);
-        let mut r: Vec<_> = rows.into_iter().take(keep).collect();
-        if budget > 0 {
-            r.push(Line::styled(format!("  and {} more: abu doctor lists all", n - keep), dim()));
-        }
-        r
-    };
+    let gaps = used + 3 <= h; // blank lines between sections, when everything fits
 
     let mut out = title;
-    for section in [facts, [profiles, shown].concat(), todo] {
-        if gaps > 0 {
+    for section in [facts, todo, profiles] {
+        if gaps {
             out.push(Line::raw(""));
         }
         out.extend(section);
     }
-    out.truncate(h);
     out
 }
 
@@ -586,6 +620,7 @@ mod tests {
             user_data_dir: PathBuf::from("/home/me/.config").join(kind.linux_dir),
             manifest_path: PathBuf::from("/home/me/.config").join(kind.linux_dir).join("NativeMessagingHosts/dev.auren.abu.json"),
             manifest,
+            custom: false,
             unsupported: None,
             profiles,
         }
@@ -598,6 +633,8 @@ mod tests {
             ext_dir: PathBuf::from("/home/me/.local/share/abu/extension"),
             config_path: PathBuf::from("/home/me/.config/abu/config.toml"),
             uploads_on: false,
+            config_error: None,
+            binary_error: None,
         });
         a
     }
@@ -647,7 +684,7 @@ mod tests {
             render(&a, w, h);
             a.overlay = Some(Overlay::Help);
             render(&a, w, h);
-            a.overlay = Some(Overlay::Steps { browser: "Brave", lines: setup::load_steps(Path::new("/x")) });
+            a.overlay = Some(Overlay::Steps { browser: "Brave".into(), lines: setup::load_steps(Path::new("/x")), reload: Some("Reload it.".into()) });
             render(&a, w, h);
             a.overlay = None;
         }
@@ -673,8 +710,98 @@ mod tests {
             println!("{out}");
         }
         let out = render(&a, 80, 24);
-        assert!(out.contains("more: abu doctor lists all"), "{out}");
         assert!(out.contains("--force"), "the fix for a foreign manifest stays visible\n{out}");
+        // The 12 profiles are all there to scroll to.
+        let mut a = a;
+        for _ in 0..10 {
+            a.key(KeyEvent::from(KeyCode::PageDown));
+            render(&a, 80, 24);
+        }
+        assert!(a.max_scroll.get() > 0 && a.scroll == a.max_scroll.get());
+        let end = render(&a, 80, 24);
+        assert!(end.contains("Connected") && end.contains("Profiles (12)"), "{end}");
+        assert_eq!(end.split("Profiles (12)").nth(1).unwrap().matches("Aleksandra").count(), 12, "{end}");
+    }
+
+    #[test]
+    fn fixes_come_first_on_a_short_terminal() {
+        let mut a = sample();
+        let out = render(&a, 40, 12);
+        assert!(out.contains("Not registered: Brave"), "{out}");
+        assert!(!out.contains("Personal"), "profiles wait below the fixes\n{out}");
+        // PgDn reaches them, and the keys line says so; a new selection starts at the top.
+        let before = render(&a, 80, 8);
+        assert!(before.contains("PgUp/PgDn scroll"), "{before}");
+        for _ in 0..5 {
+            a.key(KeyEvent::from(KeyCode::PageDown));
+            render(&a, 40, 12);
+        }
+        assert!(render(&a, 40, 12).contains("Personal"));
+        a.key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(a.scroll, 0);
+    }
+
+    #[test]
+    fn config_problems_are_shown_with_their_fix() {
+        let mut a = sample();
+        a.scan.as_mut().unwrap().config_error = Some("/home/me/.config/abu/config.toml: unknown field `blok`".into());
+        let out = render(&a, 100, 40);
+        assert!(out.contains("Config problem: /home/me/.config/abu/config.toml: unknown field") && out.contains("Fix that file"), "{out}");
+        assert!(!out.contains("Uploads are off"), "{out}");
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abu-tui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn replacing_another_programs_entry_needs_the_same_entry_still_there() {
+        let d = tmp("confirm");
+        let (hosts, me) = (d.join("NativeMessagingHosts"), d.join("abu"));
+        std::fs::create_dir(&hosts).unwrap();
+        std::fs::set_permissions(&hosts, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = hosts.join("dev.auren.abu.json");
+        let entry = |path: &str| serde_json::json!({"name": "dev.auren.abu", "path": path, "type": "stdio"}).to_string();
+        let mut a = sample();
+        a.me = Ok(me.clone());
+        a.scan.as_mut().unwrap().browsers[0].manifest_path = m.clone();
+        let press = |a: &mut App, c| a.key(KeyEvent::from(KeyCode::Char(c)));
+
+        // Declined: untouched.
+        std::fs::write(&m, entry("/opt/other/abu")).unwrap();
+        press(&mut a, 'r');
+        assert!(a.confirm.is_some() && render(&a, 80, 24).contains("Replace it with this abu? (y/n)"));
+        press(&mut a, 'n');
+        assert_eq!(std::fs::read_to_string(&m).unwrap(), entry("/opt/other/abu"));
+
+        // Changed while the question was open: cancelled.
+        press(&mut a, 'r');
+        std::fs::write(&m, entry("/opt/third/abu")).unwrap();
+        press(&mut a, 'y');
+        assert_eq!(std::fs::read_to_string(&m).unwrap(), entry("/opt/third/abu"));
+        assert!(a.note.as_ref().unwrap().1.contains("changed while you were deciding"));
+
+        // Unchanged: replaced.
+        press(&mut a, 'r');
+        assert_eq!(press(&mut a, 'y'), Flow::Rescan);
+        assert_eq!(setup::manifest_state(&m, &me), Manifest::Ok);
+    }
+
+    #[test]
+    fn unpacking_again_tells_loaded_profiles_to_reload() {
+        let d = tmp("reload").join("data/abu/extension");
+        let mut a = sample();
+        a.scan.as_mut().unwrap().ext_dir = d.clone();
+        a.key(KeyEvent::from(KeyCode::Char('e')));
+        let out = render(&a, 80, 24);
+        assert!(out.contains("Load the extension in Brave") && out.contains("Reload on Auren Browser Use") && out.contains("Brave (Personal)"), "{out}");
+        a.key(KeyEvent::from(KeyCode::Esc));
+        // Nothing changed the second time: no reload advice.
+        a.key(KeyEvent::from(KeyCode::Char('e')));
+        assert!(!render(&a, 80, 24).contains("Reload on Auren"));
     }
 
     #[test]
@@ -690,7 +817,7 @@ mod tests {
     #[test]
     fn unsupported_and_all_good() {
         let mut b = browser("chrome", Manifest::Missing, vec![]);
-        b.unsupported = setup::unsupported_reason(Path::new("/var/lib/flatpak/exports/bin/x"), Path::new("/home/me"));
+        b.unsupported = setup::unsupported_reason(b.kind, Some(Path::new("/var/lib/flatpak/exports/bin/x")), Path::new("/home/me"), Path::new("/"));
         let out = render(&app(vec![b]), 80, 24);
         assert!(out.contains("Flatpak build") && out.contains("unsupported"), "{out}");
         let mut good = app(vec![browser("brave", Manifest::Ok, vec![profile(0, "Me", "", Ext::On { ours: true }, true)])]);

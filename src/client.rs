@@ -176,9 +176,15 @@ pub struct Conn {
 
 impl Conn {
     pub fn connect(host: &Host, session: &str, client: &str) -> Result<Conn, CallError> {
+        Conn::connect_within(host, session, client, CALL_TIMEOUT)
+    }
+
+    /// Like `connect`, with `timeout` for each read and write (for probes that must not hang).
+    pub fn connect_within(host: &Host, session: &str, client: &str, timeout: Duration) -> Result<Conn, CallError> {
         let w = UnixStream::connect(&host.socket).map_err(|e| CallError::new("not_connected", format!("can't reach {}: {e}", host.key)))?;
         let r = w.try_clone().map_err(|e| CallError::new("internal", e.to_string()))?;
-        w.set_read_timeout(Some(CALL_TIMEOUT)).ok();
+        w.set_read_timeout(Some(timeout)).ok();
+        w.set_write_timeout(Some(timeout)).ok();
         let mut c = Conn { r: BufReader::new(r), w, next: 0, events: VecDeque::new() };
         let hello = c.call("hello", json!({"session": session, "client": client}))?;
         if hello["protocol"] != 1 {

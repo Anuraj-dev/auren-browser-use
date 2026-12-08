@@ -11,7 +11,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 | M2 | Extension: connection, identity, tabs incl. app windows, debugger, events | done: Codex findings (with M3) fixed, 22 e2e pass |
 | M3 | Actions, snapshot and diff, read-back checks | done: 16/16 Codex findings fixed (3 with a stated residual limit), race regression tests added |
 | M4 | CLI and MCP | done: 9/9 Codex findings fixed; 37 unit + 12 CLI/MCP + 12 host tests pass |
-| M5 | TUI setup and status | built (Sonnet): `abu setup`, `abu doctor`, TUI; render tests at 80x24/60x20/tiny; Codex review: 12 findings, fixes in progress |
+| M5 | TUI setup and status | done: `abu setup`, `abu doctor`, TUI; 12/12 Codex findings fixed; 47 unit + 24 integration tests pass |
 | M6 | Python client, docs/auren-migration.md | client built (used by the e2e suite); migration doc written |
 | M7 | End-to-end tests in throwaway Chromium, final Codex security review | |
 
@@ -69,6 +69,21 @@ Deferred or skipped:
 - #4 operation ids with duplicate suppression: skipped; the `applied` outcome plus "never auto-retry" covers Auren, which retries nothing that acted.
 - #28 drop the TUI: skipped, it's a Phase 1 must-have. MCP stays hand-rolled but pinned to one protocol revision with tests.
 
+### M5 review (high), 12 findings (1 P1)
+All fixed and verified by me (cargo test: 47 + 12 + 12 pass, no warnings):
+- Setup writes only into folders that are ours alone: no symlinks, our uid, not group- or world-writable.
+- Unique temp files for atomic writes.
+- Unreadable or malformed manifests aren't replaced without `--force`.
+- Ok requires every manifest field; no `"abu"` fallback when the binary path is unknown.
+- Flatpak and Snap installs are reported as unsupported.
+- Running browsers with custom data folders are scanned and registered.
+- 3 s socket timeouts on setup probes.
+- Config errors are shown as errors.
+- TUI replace confirmation is bound to the entry and re-checked.
+- Fixes come before profiles, and the detail pane scrolls (PgUp/PgDn, since j/k pick the browser).
+- Reload advice when the unpacked extension changed.
+Not testable without root: the another-uid branch of the folder check.
+
 ## Findings while building
 
 - Chromium rewrites its process title: `/proc/<pid>/cmdline` is one space-joined string, so `--user-data-dir` is
@@ -98,4 +113,4 @@ Sent to the M4 implementer: escape every page `<`; keep outcomes next to observa
 
 ## Next step
 
-Fix the M5 Codex findings, then M7 (e2e completeness + final xhigh security review), then HANDOFF.md.
+M7 (e2e completeness + final xhigh security review), then HANDOFF.md.

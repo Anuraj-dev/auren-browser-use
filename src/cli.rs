@@ -347,40 +347,46 @@ mod tests {
 /// `abu setup [browser]`: unpack the extension, register the host, and say how to load the extension.
 pub fn setup(browser: Option<&str>, force: bool) -> Result<(), String> {
     let scan = setup::scan();
-    let me = setup::this_binary();
+    let me = setup::this_binary().map_err(|e| format!("{e}: run abu from its installed path"))?;
     let chosen: Vec<&setup::BrowserState> = match browser {
         Some(key) => {
             let k = crate::identity::kind(&key.to_lowercase()).ok_or_else(|| {
                 let known: Vec<&str> = crate::identity::KINDS.iter().map(|k| k.key).collect();
                 format!("unknown browser {key:?} (known: {})", known.join(", "))
             })?;
-            let b = scan.browsers.iter().find(|b| b.kind == k);
-            vec![b.ok_or_else(|| format!("{} isn't installed: no {} on PATH and no {}", k.name, k.commands[0], setup::tilde(&crate::identity::default_user_data_dir(k))))?]
+            let found: Vec<_> = scan.browsers.iter().filter(|b| b.kind == k).collect();
+            if found.is_empty() {
+                return Err(format!("{} isn't installed: no {} on PATH and no {}", k.name, k.commands[0], setup::tilde(&crate::identity::default_user_data_dir(k))));
+            }
+            found
         }
         None if scan.browsers.is_empty() => {
             return Err("no Chromium browser found: install Brave, Chrome, Chromium, Edge, Vivaldi or Helium first".into());
         }
         None => scan.browsers.iter().collect(),
     };
-    let changed = setup::unpack(&scan.ext_dir).map_err(|e| format!("can't unpack the extension to {}: {e}", scan.ext_dir.display()))?;
+    let changed = setup::unpack(&scan.ext_dir).map_err(|e| format!("can't unpack the extension: {e}"))?;
     println!("Extension {} {}", if changed { "unpacked to" } else { "already up to date in" }, setup::tilde(&scan.ext_dir));
+    if let Some(hint) = setup::reload_hint(changed, &chosen) {
+        println!("{hint}");
+    }
     let (mut failed, mut load) = (false, vec![]);
     for b in chosen {
         if let Some(why) = &b.unsupported {
-            println!("{}: skipped. {why}", b.name());
+            println!("{}: skipped. {why}", b.title());
             continue;
         }
         match setup::register(&b.manifest_path, &me, force) {
-            Ok(()) => println!("{}: registered, wrote {}", b.name(), setup::tilde(&b.manifest_path)),
+            Ok(()) => println!("{}: registered, wrote {}", b.title(), setup::tilde(&b.manifest_path)),
             Err(e) => {
                 failed = true;
                 let hint = if matches!(e, setup::RegisterError::Foreign(_)) { format!(" Run `abu setup {} --force` to replace it.", b.kind.key) } else { String::new() };
-                println!("{}: not registered, {e}.{hint}", b.name());
+                println!("{}: not registered, {e}.{hint}", b.title());
                 continue;
             }
         }
         if b.profiles.is_empty() || b.profiles.iter().any(|p| !matches!(p.ext, setup::Ext::On { .. })) {
-            load.push(b.name());
+            load.push(b.title());
         }
     }
     if !load.is_empty() {
@@ -399,7 +405,7 @@ pub fn doctor() -> bool {
         println!("No Chromium browser found. Install Brave, Chrome, Chromium, Edge, Vivaldi or Helium, then run `abu setup`.");
     }
     for b in &scan.browsers {
-        println!("{}  {}", b.name(), b.status(&scan.ext_dir).label());
+        println!("{}  {}", b.title(), b.status(&scan.ext_dir).label());
         println!("  Data folder  {}", setup::tilde(&b.user_data_dir));
         println!("  Host         {}", b.manifest.label());
         for p in &b.profiles {

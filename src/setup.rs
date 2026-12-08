@@ -7,10 +7,14 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// How long one status probe may wait on a host, per read or write: a hung host frees its slot after this.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const EXTENSION_FILES: [(&str, &[u8]); 2] = [
     ("manifest.json", include_bytes!("../extension/dist/manifest.json")),
@@ -36,7 +40,7 @@ impl Manifest {
             Manifest::Missing => "Not registered",
             Manifest::Outdated => "Registered for a different extension ID",
             Manifest::Elsewhere(_) => "Starts another program",
-            Manifest::Unreadable(_) => "Can't read the file",
+            Manifest::Unreadable(_) => "Not a valid host entry",
         }
     }
 }
@@ -78,6 +82,8 @@ pub struct BrowserState {
     pub user_data_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub manifest: Manifest,
+    /// A folder a running browser was started with, not the default one.
+    pub custom: bool,
     /// Why abu can't be set up for it (sandboxed builds).
     pub unsupported: Option<String>,
     pub profiles: Vec<ProfileState>,
@@ -89,6 +95,10 @@ pub struct Scan {
     pub ext_dir: PathBuf,
     pub config_path: PathBuf,
     pub uploads_on: bool,
+    /// Why config.toml didn't load.
+    pub config_error: Option<String>,
+    /// Why abu couldn't find its own path.
+    pub binary_error: Option<String>,
 }
 
 /// A live connection, as far as setup cares.
@@ -137,15 +147,17 @@ impl Status {
 
 #[derive(Debug)]
 pub enum RegisterError {
-    /// The manifest starts another program (its path); pass `force` to replace it.
-    Foreign(String),
+    /// The manifest isn't ours (starts another program, or isn't a usable manifest); pass `force` to replace it.
+    Foreign(Manifest),
     Io(String),
 }
 
 impl fmt::Display for RegisterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            RegisterError::Foreign(p) => write!(f, "the host entry starts {p}, not this abu"),
+            RegisterError::Foreign(Manifest::Elsewhere(p)) => write!(f, "the host entry starts {p}, not this abu"),
+            RegisterError::Foreign(Manifest::Unreadable(e)) => write!(f, "the host entry isn't usable ({e})"),
+            RegisterError::Foreign(_) => f.write_str("the host entry isn't ours"),
             RegisterError::Io(e) => f.write_str(e),
         }
     }
@@ -153,8 +165,9 @@ impl fmt::Display for RegisterError {
 
 // ---- reading the machine ----
 
-pub fn this_binary() -> PathBuf {
-    std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_else(|_| PathBuf::from("abu"))
+/// abu's own absolute path, which the browser's host entry must name.
+pub fn this_binary() -> Result<PathBuf, String> {
+    std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("can't tell where abu is installed ({e})"))
 }
 
 /// `$XDG_DATA_HOME/abu/extension`.
@@ -175,20 +188,46 @@ pub fn tilde(p: &Path) -> String {
 }
 
 pub fn scan() -> Scan {
-    let (me, ext_dir) = (this_binary(), extension_dir());
+    let (me, binary_error) = match this_binary() {
+        Ok(p) => (p, None),
+        Err(e) => (PathBuf::new(), Some(e)),
+    };
+    let ext_dir = extension_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let live = live_hosts();
-    let browsers = identity::KINDS
-        .iter()
-        .filter_map(|k| {
-            let found = k.commands.iter().find_map(|c| on_path(c, &path).map(|p| (c.to_string(), p)));
-            let udd = identity::default_user_data_dir(k);
-            (found.is_some() || udd.is_dir()).then(|| inspect(k, found, udd, &me, &ext_dir, &live))
-        })
-        .collect();
+    let mut browsers = vec![];
+    for k in identity::KINDS {
+        let found = k.commands.iter().find_map(|c| on_path(c, &path).map(|p| (c.to_string(), p)));
+        let unsupported = unsupported_reason(k, found.as_ref().map(|f| f.1.as_path()), &identity::home(), Path::new("/"));
+        let command = found.map(|f| f.0);
+        let default = identity::default_user_data_dir(k);
+        if command.is_some() || unsupported.is_some() || default.is_dir() {
+            browsers.push(inspect(k, command.clone(), unsupported.clone(), default.clone(), &me, &ext_dir, &live));
+        }
+        for dir in custom_dirs(&live, k, &default) {
+            let mut b = inspect(k, command.clone(), unsupported.clone(), dir, &me, &ext_dir, &live);
+            b.custom = true;
+            browsers.push(b);
+        }
+    }
     let config_path = crate::config::path();
-    let uploads_on = crate::config::load().is_ok_and(|c| !c.upload_dirs.is_empty());
-    Scan { browsers, ext_dir, config_path, uploads_on }
+    let (uploads_on, config_error) = match crate::config::load() {
+        Ok(c) => (!c.upload_dirs.is_empty(), None),
+        Err(e) => (false, Some(e)),
+    };
+    Scan { browsers, ext_dir, config_path, uploads_on, config_error, binary_error }
+}
+
+/// Folders of live connections of `kind` that aren't its default one (the browser was started with --user-data-dir).
+fn custom_dirs(live: &[Live], kind: &Kind, default: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for l in live.iter().filter(|l| l.browser == kind.key && !l.user_data_dir.is_empty()) {
+        let d = PathBuf::from(&l.user_data_dir);
+        if !same_dir(&d, default) && !out.iter().any(|o| same_dir(o, &d)) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 fn on_path(cmd: &str, path: &OsStr) -> Option<PathBuf> {
@@ -197,7 +236,7 @@ fn on_path(cmd: &str, path: &OsStr) -> Option<PathBuf> {
         .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// Live connections, each asked once for its file-access setting (a host that doesn't answer in 3 s is
+/// Live connections, each asked once for its file-access setting (a host that doesn't answer in time is
 /// listed without it).
 fn live_hosts() -> Vec<Live> {
     let hosts = connections();
@@ -205,13 +244,13 @@ fn live_hosts() -> Vec<Live> {
     for (i, h) in hosts.iter().cloned().enumerate() {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let status = Conn::connect(&h, "abu-setup", "abu-setup").and_then(|mut c| c.call("status", json!({})));
+            let status = Conn::connect_within(&h, "abu-setup", "abu-setup", PROBE_TIMEOUT).and_then(|mut c| c.call("status", json!({})));
             let _ = tx.send((i, status.ok().and_then(|r| r["file_access"].as_bool())));
         });
     }
     drop(tx);
     let mut access = vec![None; hosts.len()];
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
     while let Ok((i, v)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         access[i] = v;
     }
@@ -226,10 +265,11 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     std::fs::canonicalize(a).unwrap_or_else(|_| a.into()) == std::fs::canonicalize(b).unwrap_or_else(|_| b.into())
 }
 
-/// Everything about one installed browser. `found` is the command that starts it and where it was found.
+/// Everything about one installed browser. `command` starts it; `unsupported` says why abu can't serve it.
 pub fn inspect(
     kind: &'static Kind,
-    found: Option<(String, PathBuf)>,
+    command: Option<String>,
+    unsupported: Option<String>,
     user_data_dir: PathBuf,
     me: &Path,
     ext_dir: &Path,
@@ -248,28 +288,43 @@ pub fn inspect(
         .collect();
     BrowserState {
         kind,
-        unsupported: found.as_ref().and_then(|(_, p)| unsupported_reason(p, &identity::home())),
-        command: found.map(|(c, _)| c),
+        unsupported,
+        command,
         manifest: manifest_state(&manifest_path, me),
+        custom: false,
         manifest_path,
         user_data_dir,
         profiles,
     }
 }
 
-/// Sandboxed builds can't start abu: the sandbox hides it from the browser.
-pub fn unsupported_reason(cmd: &Path, home: &Path) -> Option<String> {
-    let real = std::fs::canonicalize(cmd).unwrap_or_else(|_| cmd.into());
-    let under = |p: &Path, roots: &[&Path]| roots.iter().any(|r| p.starts_with(r));
-    let flatpak = [Path::new("/var/lib/flatpak"), &home.join(".local/share/flatpak")];
-    let snap = [Path::new("/snap"), Path::new("/var/lib/snapd/snap")];
-    if under(cmd, &flatpak) || under(&real, &flatpak) {
-        Some("Flatpak build: its sandbox keeps the browser from starting abu. Use a regular install.".into())
-    } else if under(cmd, &snap) || under(&real, &snap) {
-        Some("Snap build: its sandbox keeps the browser from starting abu. Use a regular install.".into())
-    } else {
-        None
+fn flatpak_id(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "chromium" => "org.chromium.Chromium",
+        "chrome" => "com.google.Chrome",
+        "brave" => "com.brave.Browser",
+        "edge" => "com.microsoft.Edge",
+        "vivaldi" => "com.vivaldi.Vivaldi",
+        _ => return None,
+    })
+}
+
+/// Sandboxed builds (Flatpak, Snap) can't start a program outside their sandbox. `root` is `/` outside tests.
+pub fn unsupported_reason(kind: &Kind, cmd: Option<&Path>, home: &Path, root: &Path) -> Option<String> {
+    let flatpak = [root.join("var/lib/flatpak"), home.join(".local/share/flatpak")];
+    let snap = [root.join("snap"), root.join("var/lib/snapd/snap")];
+    let real = cmd.map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| c.into()));
+    let under = |roots: &[PathBuf]| [cmd, real.as_deref()].into_iter().flatten().any(|p| roots.iter().any(|r| p.starts_with(r)));
+    let why = |what: &str| Some(format!("{what} build: sandboxed builds can't start a native host outside the sandbox. Use a regular install."));
+    if under(&flatpak) {
+        return why("Flatpak");
     }
+    if under(&snap) || (cmd == Some(root.join("usr/bin/chromium-browser").as_path()) && root.join("snap/chromium").exists()) {
+        return why("Snap");
+    }
+    // No regular command: a Flatpak app folder is all there is of this browser.
+    let id = flatpak_id(kind.key).filter(|_| cmd.is_none())?;
+    (home.join(".var/app").join(id).is_dir() || flatpak.iter().any(|r| r.join("app").join(id).is_dir())).then(|| why("Flatpak")).flatten()
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -287,11 +342,17 @@ pub fn manifest_state(path: &Path, me: &Path) -> Manifest {
         Err(e) => return Manifest::Unreadable(e.to_string()),
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return Manifest::Unreadable("it isn't valid JSON".into()) };
+    if v["name"] != HOST_NAME {
+        return Manifest::Unreadable(format!("it doesn't name the host {HOST_NAME}"));
+    }
     let target = v["path"].as_str().unwrap_or("");
-    if !same_dir(Path::new(target), me) {
+    if target.is_empty() {
+        return Manifest::Unreadable("it names no program".into());
+    }
+    if !Path::new(target).is_absolute() || !same_dir(Path::new(target), me) {
         return Manifest::Elsewhere(target.to_owned());
     }
-    if v["allowed_origins"] == expected_origins() { Manifest::Ok } else { Manifest::Outdated }
+    if v["type"] == "stdio" && v["allowed_origins"] == expected_origins() { Manifest::Ok } else { Manifest::Outdated }
 }
 
 /// Our extension in a profile folder: Secure Preferences first (where unpacked extensions are kept), then Preferences.
@@ -315,23 +376,55 @@ pub fn ext_state(profile_dir: &Path, ext_dir: &Path) -> Ext {
 
 // ---- doing things ----
 
-/// Writes a file next to its final name, then renames it over: readers never see half a file.
+/// Writes a file next to its final name, then renames it over: readers never see half a file. The temporary
+/// name is unique and opened with create_new, so a planted file or link there is never written through.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
-    f.write_all(bytes)?;
-    drop(f);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-    std::fs::rename(&tmp, path)
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let tmp = path.with_file_name(format!(".{name}.{}.{nanos}.{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o644))?; // whatever the umask said
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
-/// Writes the manifest that lets the browser start `me`. Refuses to replace a manifest that starts another
-/// program unless `force`.
+/// A folder we may write into: ours, not a symlink, writable by nobody else. Missing folders (and missing
+/// parents) are created, then held to the same rule.
+fn safe_dir(dir: &Path) -> io::Result<()> {
+    let bad = |why: &str| io::Error::other(format!("{} {why}", dir.display()));
+    if let Some(parent) = dir.parent().filter(|p| std::fs::symlink_metadata(p).is_err()) {
+        safe_dir(parent)?;
+    }
+    if std::fs::symlink_metadata(dir).is_err() {
+        std::fs::DirBuilder::new().mode(0o755).create(dir).map_err(|e| bad(&format!("can't be created: {e}")))?;
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    if m.file_type().is_symlink() {
+        Err(bad("is a symlink: replace it with a real folder, then try again"))
+    } else if !m.is_dir() {
+        Err(bad("isn't a folder: move it away, then try again"))
+    } else if m.uid() != unsafe { libc::getuid() } {
+        Err(bad("belongs to another user: give it back with chown, then try again"))
+    } else if m.mode() & 0o022 != 0 {
+        Err(bad("can be written by others: run chmod go-w on it, then try again"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Writes the manifest that lets the browser start `me`. Refuses to replace a manifest that isn't ours
+/// (another program, or one abu can't make sense of) unless `force`.
 pub fn register(manifest_path: &Path, me: &Path, force: bool) -> Result<(), RegisterError> {
-    if let (false, Manifest::Elsewhere(p)) = (force, manifest_state(manifest_path, me)) {
-        return Err(RegisterError::Foreign(p));
+    if let (false, m @ (Manifest::Elsewhere(_) | Manifest::Unreadable(_))) = (force, manifest_state(manifest_path, me)) {
+        return Err(RegisterError::Foreign(m));
     }
     let manifest = json!({
         "name": HOST_NAME,
@@ -341,22 +434,40 @@ pub fn register(manifest_path: &Path, me: &Path, force: bool) -> Result<(), Regi
         "allowed_origins": expected_origins(),
     });
     let io = |e: io::Error| RegisterError::Io(format!("can't write {}: {e}", manifest_path.display()));
-    std::fs::create_dir_all(manifest_path.parent().unwrap_or(Path::new("."))).map_err(io)?;
+    safe_dir(manifest_path.parent().unwrap_or(Path::new("."))).map_err(io)?;
     write_atomic(manifest_path, &serde_json::to_vec_pretty(&manifest).unwrap()).map_err(io)
 }
 
 /// Writes the embedded extension into `dir`, touching only files whose content differs. True if any changed.
 pub fn unpack(dir: &Path) -> io::Result<bool> {
-    std::fs::create_dir_all(dir)?;
+    safe_dir(dir)?;
     let mut changed = false;
     for (name, bytes) in EXTENSION_FILES {
         let p = dir.join(name);
         if std::fs::read(&p).ok().as_deref() != Some(bytes) {
-            write_atomic(&p, bytes)?;
+            write_atomic(&p, bytes).map_err(|e| io::Error::other(format!("can't write {}: {e}", p.display())))?;
             changed = true;
         }
     }
     Ok(changed)
+}
+
+/// After new extension files were unpacked, a browser that already runs the extension keeps the old ones
+/// until it's reloaded.
+pub fn reload_hint(changed: bool, browsers: &[&BrowserState]) -> Option<String> {
+    if !changed {
+        return None;
+    }
+    let loaded: Vec<String> = browsers
+        .iter()
+        .filter_map(|b| {
+            let names: Vec<&str> = b.profiles.iter().filter(|p| p.ext == (Ext::On { ours: true })).map(|p| &*p.profile.name).collect();
+            (!names.is_empty()).then(|| format!("{} ({})", b.title(), names.join(", ")))
+        })
+        .collect();
+    (!loaded.is_empty()).then(|| {
+        format!("The extension files changed. In chrome://extensions, click Reload on Auren Browser Use in each profile that has it loaded: {}.", loaded.join("; "))
+    })
 }
 
 /// The same four steps in every browser.
@@ -374,6 +485,11 @@ pub fn load_steps(dir: &Path) -> Vec<String> {
 impl BrowserState {
     pub fn name(&self) -> &'static str {
         self.kind.name
+    }
+
+    /// The name as listed: a browser started on its own folder is told apart from the default one.
+    pub fn title(&self) -> String {
+        if self.custom { format!("{} (custom)", self.kind.name) } else { self.kind.name.into() }
     }
 
     fn count(&self, f: impl Fn(&ProfileState) -> bool) -> usize {
@@ -400,12 +516,12 @@ impl BrowserState {
             Manifest::Elsewhere(p) => add(
                 Level::Error,
                 format!("{name} starts another program for abu: {p}"),
-                format!("Press r to replace it, or run: abu setup {} --force", self.kind.key),
+                format!("Press r, then y, to replace it, or run: abu setup {} --force", self.kind.key),
             ),
             Manifest::Unreadable(e) => add(
                 Level::Error,
-                format!("Can't read {}: {e}", tilde(&self.manifest_path)),
-                "Check the file's permissions, then press r to write it again.".into(),
+                format!("The host entry {} isn't usable: {e}", tilde(&self.manifest_path)),
+                format!("Press r, then y, to write a fresh one, or run: abu setup {} --force", self.kind.key),
             ),
         }
         let total = self.profiles.len();
@@ -469,19 +585,31 @@ impl Scan {
 
     /// Problems that aren't about one browser.
     pub fn general_problems(&self) -> Vec<Problem> {
-        if self.uploads_on {
-            return vec![];
+        let mut out = vec![];
+        if let Some(e) = &self.binary_error {
+            out.push(Problem { level: Level::Error, text: format!("abu {e}"), fix: "Run abu from its installed path.".into() });
         }
-        vec![Problem {
-            level: Level::Info,
-            text: "Uploads are off".into(),
-            fix: format!("To let agents upload files, list folders in upload_dirs in {}.", tilde(&self.config_path)),
-        }]
+        if let Some(e) = &self.config_error {
+            out.push(Problem {
+                level: Level::Error,
+                text: format!("Config problem: {e}"),
+                fix: "Fix that file. abu won't start in any browser while it is broken.".into(),
+            });
+        } else if !self.uploads_on {
+            out.push(Problem {
+                level: Level::Info,
+                text: "Uploads are off".into(),
+                fix: format!("To let agents upload files, list folders in upload_dirs in {}.", tilde(&self.config_path)),
+            });
+        }
+        out
     }
 
     /// Something is connected and nothing is broken.
     pub fn healthy(&self) -> bool {
-        self.connected() > 0 && self.browsers.iter().all(|b| b.status(&self.ext_dir) != Status::Error)
+        self.connected() > 0
+            && self.browsers.iter().all(|b| b.status(&self.ext_dir) != Status::Error)
+            && self.general_problems().iter().all(|p| p.level != Level::Error)
     }
 }
 
@@ -499,6 +627,12 @@ mod tests {
 
     fn brave() -> &'static Kind {
         identity::kind("brave").unwrap()
+    }
+
+    /// A folder abu accepts to write into (what a browser makes), whatever the umask.
+    fn mkdir(p: &Path) {
+        fs::create_dir_all(p).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -521,6 +655,23 @@ mod tests {
         other["path"] = json!("/opt/other/abu");
         fs::write(&m, other.to_string()).unwrap();
         assert_eq!(manifest_state(&m, &me), Manifest::Elsewhere("/opt/other/abu".into()));
+        // A relative path never names us, even if it would resolve to us from here.
+        other["path"] = json!("abu");
+        fs::write(&m, other.to_string()).unwrap();
+        assert_eq!(manifest_state(&m, &me), Manifest::Elsewhere("abu".into()));
+        // Ours but with a stale field: outdated. Not our name, or no program: not ours.
+        let mut stale = v.clone();
+        stale["type"] = json!("pipe");
+        fs::write(&m, stale.to_string()).unwrap();
+        assert_eq!(manifest_state(&m, &me), Manifest::Outdated);
+        let mut renamed = v.clone();
+        renamed["name"] = json!("com.example.other");
+        fs::write(&m, renamed.to_string()).unwrap();
+        assert!(matches!(manifest_state(&m, &me), Manifest::Unreadable(_)));
+        let mut empty = v.clone();
+        empty["path"] = json!("");
+        fs::write(&m, empty.to_string()).unwrap();
+        assert!(matches!(manifest_state(&m, &me), Manifest::Unreadable(_)));
         fs::write(&m, "{nope").unwrap();
         assert!(matches!(manifest_state(&m, &me), Manifest::Unreadable(_)));
     }
@@ -529,14 +680,123 @@ mod tests {
     fn register_keeps_another_programs_manifest() {
         let d = tmp("register");
         let (m, me) = (d.join("Host/dev.auren.abu.json"), d.join("abu"));
-        fs::create_dir_all(m.parent().unwrap()).unwrap();
+        mkdir(m.parent().unwrap());
         fs::write(&m, json!({"name": HOST_NAME, "path": "/opt/other/abu", "type": "stdio"}).to_string()).unwrap();
         let before = fs::read(&m).unwrap();
-        assert!(matches!(register(&m, &me, false), Err(RegisterError::Foreign(p)) if p == "/opt/other/abu"));
+        assert!(matches!(register(&m, &me, false), Err(RegisterError::Foreign(Manifest::Elsewhere(p))) if p == "/opt/other/abu"));
         assert_eq!(fs::read(&m).unwrap(), before);
+        // A manifest abu can't make sense of isn't ours to replace either.
+        for junk in ["{nope", "[]", "{\"name\": \"dev.auren.abu\"}"] {
+            fs::write(&m, junk).unwrap();
+            assert!(matches!(register(&m, &me, false), Err(RegisterError::Foreign(Manifest::Unreadable(_)))), "{junk}");
+            assert_eq!(fs::read_to_string(&m).unwrap(), junk);
+        }
         register(&m, &me, true).unwrap();
         assert_eq!(manifest_state(&m, &me), Manifest::Ok);
-        assert!(!m.with_file_name(".dev.auren.abu.json.tmp").exists());
+        // Ours, even if stale, is rewritten without force. No temporary file is left behind.
+        fs::write(&m, json!({"name": HOST_NAME, "path": me, "type": "stdio", "allowed_origins": ["chrome-extension://x/"]}).to_string()).unwrap();
+        register(&m, &me, false).unwrap();
+        assert_eq!(manifest_state(&m, &me), Manifest::Ok);
+        assert_eq!(fs::read_dir(m.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn writes_only_into_folders_that_are_ours_alone() {
+        let d = tmp("safe");
+        let me = d.join("abu");
+        // A symlinked extension folder is refused, and nothing lands in its target.
+        let (target, link) = (d.join("elsewhere"), d.join("ext-link"));
+        mkdir(&target);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let e = unpack(&link).unwrap_err().to_string();
+        assert!(e.contains("symlink") && e.contains("ext-link"), "{e}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        // So is a folder others can write to, for the extension and for the manifest.
+        let open = d.join("open");
+        mkdir(&open);
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(unpack(&open).unwrap_err().to_string().contains("chmod go-w"));
+        let m = open.join("dev.auren.abu.json");
+        assert!(matches!(register(&m, &me, true), Err(RegisterError::Io(e)) if e.contains("chmod go-w")));
+        assert!(!m.exists());
+        // A symlinked NativeMessagingHosts folder is refused too.
+        let hosts = d.join("browser/NativeMessagingHosts");
+        mkdir(&d.join("browser"));
+        std::os::unix::fs::symlink(&target, &hosts).unwrap();
+        assert!(matches!(register(&hosts.join("dev.auren.abu.json"), &me, false), Err(RegisterError::Io(e)) if e.contains("symlink")));
+        // Missing folders are created, mode 0755 at most, and then work.
+        let fresh = d.join("a/b/extension");
+        assert!(unpack(&fresh).unwrap());
+        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o022, 0);
+    }
+
+    #[test]
+    fn temporary_files_are_unique_and_cleaned_up() {
+        let d = tmp("atomic");
+        let f = d.join("out.json");
+        // A squatter on the old fixed temporary name changes nothing.
+        std::os::unix::fs::symlink(d.join("victim"), d.join(".out.json.tmp")).unwrap();
+        write_atomic(&f, b"one").unwrap();
+        write_atomic(&f, b"two").unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"two");
+        assert!(!d.join("victim").exists());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        // A failed rename (the destination is a folder) removes its temporary file.
+        let dir_dest = d.join("dest");
+        fs::create_dir(&dir_dest).unwrap();
+        assert!(write_atomic(&dir_dest, b"x").is_err());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn this_binary_is_absolute() {
+        assert!(this_binary().unwrap().is_absolute());
+    }
+
+    #[test]
+    fn reload_hint_names_profiles_that_run_the_old_files() {
+        let d = tmp("reload");
+        let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
+        let state = |ext_state| BrowserState {
+            profiles: vec![
+                ProfileState { profile: Profile { dir: "Default".into(), name: "Personal".into(), email: String::new() }, ext: ext_state, connected: false, file_access: None },
+                ProfileState { profile: Profile { dir: "P2".into(), name: "Work".into(), email: String::new() }, ext: Ext::Missing, connected: false, file_access: None },
+            ],
+            ..inspect(brave(), None, None, udd.clone(), &me, &ext, &[])
+        };
+        let loaded = state(Ext::On { ours: true });
+        let hint = reload_hint(true, &[&loaded]).unwrap();
+        assert!(hint.contains("Reload") && hint.contains("chrome://extensions") && hint.contains("Brave (Personal)"), "{hint}");
+        assert!(!hint.contains("Work"));
+        assert!(reload_hint(false, &[&loaded]).is_none());
+        assert!(reload_hint(true, &[&state(Ext::Missing)]).is_none());
+        assert!(reload_hint(true, &[&state(Ext::On { ours: false })]).is_none());
+    }
+
+    #[test]
+    fn config_and_binary_errors_are_errors_not_uploads_off() {
+        let d = tmp("general");
+        let (me, ext) = (d.join("abu"), d.join("ext"));
+        let b = inspect(brave(), None, None, d.join("brave"), &me, &ext, &[]);
+        let mut scan = Scan { browsers: vec![b], ext_dir: ext, config_path: d.join("config.toml"), uploads_on: false, config_error: None, binary_error: None };
+        assert_eq!(scan.general_problems()[0].text, "Uploads are off");
+        scan.config_error = Some(format!("{}: unknown field `blok`", scan.config_path.display()));
+        let p = scan.general_problems();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].level == Level::Error && p[0].text.contains("config.toml: unknown field") && !p[0].fix.is_empty());
+        scan.config_error = None;
+        scan.binary_error = Some("can't tell where abu is installed (denied)".into());
+        assert!(scan.general_problems().iter().any(|p| p.level == Level::Error && p.fix.contains("installed path")));
+        assert!(!scan.healthy());
+    }
+
+    #[test]
+    fn custom_folders_of_running_browsers_are_found() {
+        let live = |dir: &str| Live { browser: "brave".into(), user_data_dir: dir.into(), profile_dir: "Default".into(), file_access: None };
+        let default = Path::new("/nonexistent/default/brave");
+        let l = [live("/nonexistent/default/brave"), live("/nonexistent/custom"), live("/nonexistent/custom"), live("")];
+        assert_eq!(custom_dirs(&l, brave(), default), vec![PathBuf::from("/nonexistent/custom")]);
+        assert!(custom_dirs(&l, identity::kind("chrome").unwrap(), default).is_empty());
     }
 
     #[test]
@@ -580,8 +840,8 @@ mod tests {
         let d = tmp("inspect");
         let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
         fs::write(&me, "").unwrap();
-        fs::create_dir_all(udd.join("Default")).unwrap();
-        fs::create_dir_all(udd.join("Profile 2")).unwrap();
+        mkdir(&udd.join("Default"));
+        mkdir(&udd.join("Profile 2"));
         fs::write(
             udd.join("Local State"),
             json!({"profile": {"info_cache": {
@@ -596,7 +856,7 @@ mod tests {
             profile_dir: "Default".into(),
             file_access: Some(false),
         }];
-        let b = inspect(brave(), Some(("brave".into(), "/usr/bin/brave".into())), udd.clone(), &me, &ext, &live);
+        let b = inspect(brave(), Some("brave".into()), None, udd.clone(), &me, &ext, &live);
         assert_eq!(b.manifest, Manifest::Missing);
         assert_eq!(b.manifest_path, udd.join("NativeMessagingHosts/dev.auren.abu.json"));
         assert_eq!((b.profiles[0].connected, b.profiles[1].connected), (true, false));
@@ -607,17 +867,34 @@ mod tests {
         assert!(texts.iter().any(|t| t.starts_with("Connected, but file access is off")));
         assert_eq!(b.status(&ext), Status::NeedsSetup);
         register(&b.manifest_path, &me, false).unwrap();
-        let b = inspect(brave(), None, udd, &me, &ext, &live);
+        let b = inspect(brave(), None, None, udd, &me, &ext, &live);
         assert_eq!(b.status(&ext), Status::Connected);
     }
 
     #[test]
     fn sandboxed_builds_are_unsupported() {
-        let home = Path::new("/home/u");
-        assert!(unsupported_reason(Path::new("/var/lib/flatpak/exports/bin/com.brave.Browser"), home).unwrap().starts_with("Flatpak"));
-        assert!(unsupported_reason(Path::new("/home/u/.local/share/flatpak/exports/bin/x"), home).is_some());
-        assert!(unsupported_reason(Path::new("/snap/bin/chromium"), home).unwrap().starts_with("Snap"));
-        assert!(unsupported_reason(Path::new("/usr/bin/brave"), home).is_none());
+        let root = tmp("sandbox");
+        let home = root.join("home/u");
+        let (chromium, brave, chrome) = (identity::kind("chromium").unwrap(), brave(), identity::kind("chrome").unwrap());
+        let why = |k, cmd: Option<&str>| unsupported_reason(k, cmd.map(|c| root.join(c)).as_deref(), &home, &root);
+        assert_eq!(why(brave, Some("usr/bin/brave")), None);
+        assert_eq!(why(brave, None), None);
+        // By where the command lives.
+        assert!(why(brave, Some("var/lib/flatpak/exports/bin/com.brave.Browser")).unwrap().starts_with("Flatpak build: sandboxed builds can't start a native host"));
+        assert!(why(brave, Some("home/u/.local/share/flatpak/exports/bin/x")).unwrap().starts_with("Flatpak"));
+        assert!(why(chromium, Some("snap/bin/chromium")).unwrap().starts_with("Snap build"));
+        // A Snap wrapper in /usr/bin counts only while the snap is there.
+        assert_eq!(why(chromium, Some("usr/bin/chromium-browser")), None);
+        mkdir(&root.join("snap/chromium"));
+        assert!(why(chromium, Some("usr/bin/chromium-browser")).unwrap().starts_with("Snap"));
+        // With no command, an installed Flatpak app is the browser; a regular command wins.
+        assert_eq!(why(chrome, None), None);
+        mkdir(&home.join(".var/app/com.google.Chrome"));
+        assert!(why(chrome, None).unwrap().starts_with("Flatpak"));
+        assert_eq!(why(chrome, Some("usr/bin/google-chrome-stable")), None);
+        mkdir(&root.join("var/lib/flatpak/app/com.brave.Browser"));
+        assert!(why(brave, None).unwrap().starts_with("Flatpak"));
+        assert_eq!(why(identity::kind("helium").unwrap(), None), None);
     }
 
     #[test]

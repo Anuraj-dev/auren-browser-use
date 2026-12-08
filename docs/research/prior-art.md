@@ -252,7 +252,7 @@ License: **MIT** (https://raw.githubusercontent.com/iFurySt/open-browser-use/mai
 
 **Conclusion for us:** build the snapshot from **`Accessibility.getFullAXTree`** (per frame/OOPIF session) joined with a small amount of DOM data, as agent-browser does. Two cheap supplements: (a) a one-shot `Runtime.evaluate`/`DOMSnapshot.captureSnapshot` pass for cursor-pointer / onclick elements the AX tree lacks and for paint order (modal scoping, covered-element check), (b) `DOM.getContentQuads`/`getBoxModel` only for elements shown in screenshots or for click point computation.
 
-**Stable-ref algorithm to implement** (converges across agent-browser, DevTools MCP, Playwright):
+**Stable-ref algorithm to implement** (note: we do *not* adopt step 4's role+name fallback; a gone node is `stale_ref`, see decision 0004) (converges across agent-browser, DevTools MCP, Playwright):
 1. Key = `(targetId, frameId, loaderId, backendNodeId)`; value = ref string. Counter is per tab and monotonic, never reset in a session.
 2. New snapshot: for each emitted node, reuse the ref if the key exists, else mint `e<n>`. If `loaderId` changes, drop that document's map (navigation); keep a small LRU for BFCache restores (agent-browser keeps 6).
 3. Add Playwright's guard: if the node's role or accessible name changed since the ref was issued, mint a new ref (prevents "same ref, different meaning"). Disambiguate duplicates with `nth`.

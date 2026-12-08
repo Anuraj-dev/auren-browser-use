@@ -12,5 +12,8 @@ want. The host relays between its clients and its extension (that is the "broker
 **Why.** No extra process to start, supervise or hand over when a browser exits; a host lives exactly as
 long as its browser profile. A deterministic name means "Brave, Work profile" is one `connect()`.
 
-**Consequences.** A restarted host replaces the socket (unlink, then bind). Clients holding the old
-connection see EOF and reconnect by name.
+**Consequences.** Two hosts for one identity can overlap when a service worker restarts, and unlinking a
+socket doesn't disconnect its clients (Codex M0 #15). So each host holds an exclusive `flock` on
+`<key>.lock` for its life; a new host waits up to 3 s for it and otherwise exits with an error. Socket and
+sidecar are created under the lock, and removed on exit only if their inode and instance id are still the
+host's own. Clients of an exiting host see EOF and reconnect by name.

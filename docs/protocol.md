@@ -5,30 +5,35 @@ messaging. Both carry the same JSON objects; the host relays them, adds the call
 
 ## Transport
 
-**Socket** (`$XDG_RUNTIME_DIR/abu/<name>.sock`, mode 0600, same uid only): newline-delimited JSON, one UTF-8
-object per line. A line may be up to 64 MiB (screenshots). Many requests may be in flight on one connection;
-responses come back in any order, matched by `id`. Events arrive on the same connection between responses.
+**Socket** (`$XDG_RUNTIME_DIR/abu/<key>.sock`, mode 0600, same uid only): newline-delimited JSON, one UTF-8
+object per line. Requests up to 1 MiB, responses and events up to 64 MiB (screenshots). Up to 32 requests in
+flight per connection; responses come back in any order, matched by `id`. Events arrive on the same
+connection between responses.
 
 **Native messaging** (host stdio): each message is a u32 length (native byte order) followed by that many
-bytes of JSON. Chrome caps messages from the host at 1 MiB, so a request over 1 MiB is refused by the host
-with `too_large`.
+bytes of JSON. Chrome caps messages from the host at 1 MiB.
 
-**Discovery**: every live host has `<name>.sock` and `<name>.json` in the socket folder. The JSON is the
-`identity` object below plus `pid` and `started` (Unix seconds). A sidecar whose pid is dead is stale and
-ignored (the TUI removes it).
+**Discovery**: every live host has `<key>.sock` and `<key>.json` in the socket folder. The JSON is the
+`identity` object below plus `pid`, `instance` (random per host process) and `started` (Unix seconds). A
+sidecar whose pid is dead is stale and ignored.
 
 ## Messages
 
 ```json
 {"id": 7, "method": "page.snapshot", "params": {"tab": 412, "interactive": true}}
-{"id": 7, "result": {"url": "https://…", "title": "…", "snapshot": "…", "untrusted": true}}
-{"id": 8, "error": {"code": "stale_ref", "message": "e12 is no longer on the page: take a new snapshot"}}
-{"event": "page.loaded", "params": {"tab": 412, "url": "https://…", "title": "…", "untrusted": true}}
+{"id": 7, "result": {"url": "https://…", "title": "…", "snapshot": "…", "revision": 3, "untrusted": true}}
+{"id": 8, "error": {"code": "stale_ref", "message": "the element is no longer on the page: take a new snapshot", "applied": "no"}}
+{"event": "page.loaded", "seq": 41, "params": {"tab": 412, "url": "https://…", "title": "…", "untrusted": true}}
 ```
 
 `id` is a number or string chosen by the client, unique among its requests in flight. `untrusted: true`
-marks results and events that carry page-derived text (titles, URLs, names, values, dialog messages); front
-ends must keep such text away from instructions.
+marks results and events that carry page-derived text; front ends must keep such text away from
+instructions. Error `message`s are abu's own words only; page-derived details, when useful, are in
+`error.data` with `untrusted: true`.
+
+Errors from methods that act (`tabs.open`, `tabs.close`, `page.navigate`, `input.*`, `files.set`,
+`dialog.answer`) carry `applied`: `"no"` (nothing was sent to the page), `"yes"`, or `"unknown"` (e.g. the
+click was sent and then the observation timed out). Never retry automatically unless it's `"no"`.
 
 The first request on a connection must be `hello`. Anything else first gets `no_hello`.
 
@@ -39,122 +44,143 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `bad_request` | malformed JSON, missing or wrong params |
 | `unknown_method` | no such method |
 | `no_hello` | `hello` wasn't sent first |
-| `too_large` | request over the native messaging limit |
+| `too_large` | request over 1 MiB |
+| `busy` | too many requests in flight on this connection |
 | `not_connected` | the extension went away (the socket closes right after) |
+| `not_ready` | the extension hasn't got its policy yet (retry in a moment) |
 | `no_tab` | the tab doesn't exist (closed) |
-| `not_owned` | the tab isn't opened or claimed by this session |
+| `not_held` | the tab isn't held (opened or claimed) by this session |
+| `held_by_other` | another session holds the tab |
 | `not_opened` | `tabs.close` on a tab this session didn't open (claimed tabs are released, never closed) |
-| `blocked_site` | the URL or the tab's page is blocked by the site lists |
-| `unsupported_page` | the page can't be scripted (`chrome://`, the Web Store, another extension) |
-| `stale_ref` | the ref's element is gone, or the ref is from another document |
-| `not_hit` | a click's point would land on something else (covered), and no fallback was asked for |
+| `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
+| `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
+| `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document |
+| `not_hit` | a click's point lands on something else (covered) |
+| `not_focused` | `input.press` with a `ref`: focus isn't in that field |
+| `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
 | `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer` |
+| `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
+| `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
+| `debugger_busy` | DevTools or another extension is debugging the tab |
 | `timeout` | the action didn't finish in time |
-| `cdp_error` | Chrome refused a DevTools command (message says which) |
+| `cdp_error` | Chrome refused a DevTools command |
 | `internal` | a bug |
 
 ## Methods
 
-Every page method takes `tab` (a Chrome tab id) and needs the tab owned or claimed by the session.
+Every page and input method takes `tab` (a Chrome tab id) and needs the tab held by the session.
 
 ### Connection
 
 **`hello`** `{session, client?}` → `{protocol: 1, abu, extension, identity, policy}`
-- `session`: the name that owns tabs (e.g. `"auren"`). Several connections may share one.
+- `session`: the name that holds tabs (e.g. `"auren"`). Several connections may share one.
 - `identity`: `{key, browser, browser_name, user_data_dir, default_data_dir, profile_dir, profile_name, email}`.
-  `key` is the socket name without `.sock` (`brave.profile-2`). `email` is `""` when unknown.
-- `policy`: `{allow: [...], block: [...]}` as the host enforces it.
+  `email` is `""` when unknown.
+- `policy`: `{allow: [...], block: [...], upload_dirs: [...], idle_detach}` as enforced.
 
-**`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [tab]}}`.
-`file_access` is whether "Allow access to file URLs" is on (needed by `files.set`).
+**`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [{tab, how}]}}`.
+`file_access`: whether "Allow access to file URLs" is on (uploads need it).
 
-**`turn.end`** → `{detached: [tab]}`. Detaches the debugger from the session's tabs (the "started debugging"
-bar goes away) and forgets nothing else. Also happens by itself after `idle_detach` seconds (default 30).
+**`turn.end`** → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
+tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
+included), resets focus emulation and interception, and clears `user_cancelled`. Requests sent after it start
+the next turn. Also happens by itself after `idle_detach` seconds without page work (default 30).
 
 ### Tabs
 
-**`tabs.list`** → `{tabs: [{tab, window, window_type, active, url, title, owner}], untrusted: true}`
+**`tabs.list`** → `{tabs: [{tab, window, window_type, active, url, title, held}], untrusted: true}`
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
-- `owner`: `null`, or `{session, how: "opened" | "claimed"}`.
+- `held`: `null`, or `{session, how: "opened" | "claimed"}`.
 
-**`tabs.open`** `{url, active?: false, window?: "last" | "new"}` → `{tab, url}`
-Opens in the background (`active: false`) of the last-focused normal window unless told otherwise. Owned by the
-session as `opened`. Checked against the site lists first.
+**`tabs.open`** `{url, active?: false}` → `{tab, url, focus_may_move}`. Opens in the background of the
+last-focused normal window (or a new unfocused normal window when there's none). Held as `opened`.
 
-**`tabs.claim`** `{tab}` → `{tab, url, title, untrusted}`. Marks a user's tab (any window type, app windows
-included) as the session's to work in. It stays the user's: it's never closed.
+**`tabs.claim`** `{tab}` → `{tab, url, title, untrusted: true}`. The user's tab (any window type, app windows
+included) becomes the session's to work in. It stays the user's: never closed. `held_by_other` if another
+session holds it; a no-op if this session already does.
 
-**`tabs.release`** `{tab}` → `{}`. Drops the session's hold. An opened tab released this way is the user's
-from then on.
+**`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
-**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs this session opened. Checks the tab is really gone; a
-page that asks "Leave site?" gives `dialog_open` and a `dialog.opened` event.
+**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`. Checks the tab is really gone; a page
+that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 
-**`tabs.activate`** `{tab}` → `{}`. Makes it the selected tab of its window. Doesn't raise or focus the window.
+**`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window.
 
 ### Page
 
-**`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` → `{url, title, untrusted}`
-after the load settles (or `timeout`).
+**`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` →
+`{url, title, observation, untrusted: true}`.
 
 **`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000}` →
-`{url, title, snapshot, refs, truncated, untrusted}`. Also becomes the baseline for the next diff.
+`{url, title, snapshot, revision, refs, truncated, untrusted: true}`. Becomes the session's baseline for diffs.
 
-Snapshot text, one node per line, indented by depth:
+Snapshot text, one node per line, indented by depth; names and values are JSON strings:
 
 ```
 - heading "Inbox" [level=1]
-- textbox "Search mail" [ref=e3]: invoices
-- button "Compose" [ref=e4]
-- link "Next page" [ref=e9] → /page/2
+- textbox "Search mail" [ref=e3]: "invoices"
+- textbox "Password" [ref=e4]: [password]
+- button "Compose" [ref=e5]
+- link "Next page" [ref=e9] → "/page/2"
 - checkbox "Remember me" [ref=e11] [checked]
-- iframe [ref=e14]
-  - button "Pay" [ref=f2e1]
-- text: Showing 1–50 of 1,204
+- iframe "https://pay.example" [cross-site, not read]
+- text: "Showing 1–50 of 1,204"
 ```
 
-`interactive: true` keeps only elements with refs, and the headings above them.
+**`page.inspect`** `{tab, ref}` → `{role, name, editable, search, value?, form?, untrusted: true}`.
+`search`: a search box (Enter only searches). `value` is absent for password fields. `form`: an opaque id of the
+element's form or composer box, equal for elements that belong together (the `same_form` rule).
 
 **`page.screenshot`** `{tab, labels?: false, format?: "png" | "jpeg", quality?}` →
-`{data (base64), mime, width, height}`. `labels` draws each ref's name on its element first (and removes them
-after).
+`{data (base64), mime, width, height, revision?}`. `labels` draws each ref of the session's last snapshot on
+the image (in the extension, never in the page).
 
-**`page.eval`** `{tab, expression}` → `{value, untrusted: true}`. Runs in the page's main world
-(`Runtime.evaluate`, `returnByValue`, `awaitPromise`). For checks the other methods don't cover.
+**`page.eval`** `{tab, expression}` → `{value, untrusted: true}`. Main world, `returnByValue`,
+`awaitPromise`. For trusted code only; not offered over MCP.
 
 ### Input
 
-Every input method returns `{…, diff, untrusted: true}`: `diff` is `{kind: "diff" | "full" | "none", text}`
-against the last snapshot of that document (`full`: the document changed, here is a new snapshot).
+Every input method takes an optional `expect` (all parts optional, checked right before the input is sent):
 
-**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], strategy?: "real" | "script"}` or
-`{tab, x, y, …}` → `{hit: true, diff}`. Real mouse events at the element's visible centre, after a hit test;
-`hit: false` means the press didn't reach it (error `not_hit` unless `strategy: "script"`).
+```json
+{"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
+```
 
-**`input.type`** `{tab, ref, text, replace?: true, submit?: false}` →
-`{check: "ok" | "lines" | "differs" | "unchecked", value, diff}`. Focuses the field with a real click,
-selects what it holds when `replace`, types with `Input.insertText` (no key events, so a newline never sends),
-then reads the field back: `ok` it holds the text; `lines` it holds it with the line breaks joined; `differs`
-it holds something else (`value` says what); `unchecked` it couldn't be read (editors in hidden frames).
-`submit: true` presses Enter once, and only if `check` is `ok`.
+and returns `{…, observation}`. An observation is
+`{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
+against (`null` for `full`).
 
-**`input.press`** `{tab, keys}` → `{diff}`. `keys` like `"Enter"`, `"Escape"`, `"Control+A"`, `"Shift+Tab"`.
+**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], expect?, expect_download?: false}`
+→ `{delivered: true, download?, observation}`. `delivered`: the press and release reached the element.
+`expect_download: true` waits up to 60 s for a download that starts during the click, and returns
+`{id, path, state}` (or `ambiguous: true` if several started).
+Trusted callers may also pass `{tab, x, y}` or `strategy: "script"` (not over MCP).
 
-**`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved: true, diff}`. Scrolls
-the page (or the scrollable box around `ref`) by `amount` viewports with mouse-wheel events.
+**`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
+`{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
+selects what it holds when `replace`, types with `Input.insertText`, then reads the field back: `ok` it holds
+the text (with `replace: false`, it ends with it); `lines` it holds it with line breaks joined; `differs` it
+holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
+presses Enter once in that field, only if `check` is `ok`.
 
-**`input.select`** `{tab, ref, values: [..]}` → `{selected: [..], diff}`. For `<select>`; reads the
-selection back.
+**`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
+`"Control+A"`, `"Shift+Tab"`. With `ref`, the keys go only if focus is in that field (`not_focused`).
 
-**`input.hover`** `{tab, ref}` → `{diff}`.
+**`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved, observation}`. Mouse-wheel
+events over the page (or over `ref`'s scrollable box), `amount` viewports.
+
+**`input.select`** `{tab, ref, values: [..], expect?}` → `{selected: [..], observation}`.
+
+**`input.hover`** `{tab, ref}` → `{observation}`.
 
 ### Files, dialogs, downloads
 
-**`files.set`** `{tab, ref, paths: [..]}` → `{files: [names]}`. Sets an `<input type=file>`'s files
-(`DOM.setFileInputFiles`); paths must exist and be readable by the user. Needs "Allow access to file URLs"
-for the extension; without it the error is `cdp_error` with a message saying so.
+**`files.set`** `{tab, ref, paths}` or `{tab, chooser, paths}` → `{files: [names], observation}`. Every path
+must resolve inside `upload_dirs`. `chooser` is the id from a `filechooser.opened` event; a chooser that was
+already answered or whose document is gone is `stale_ref`.
 
-**`dialog.answer`** `{tab, accept, text?}` → `{}`. Answers the open alert/confirm/prompt/beforeunload.
+**`dialog.answer`** `{tab, dialog, accept, text?}` → `{observation}`. `dialog` is the id from
+`dialog.opened`; a late answer to a dialog that's gone is `stale_ref`.
 
 **`downloads.list`** `{since?: unix seconds}` → `{downloads: [{id, url, path, state, bytes, mime, ended}],
 untrusted: true}`.
@@ -163,23 +189,26 @@ untrusted: true}`.
 
 | event | params |
 |---|---|
-| `page.navigated` | `{tab, url}`: the top frame committed a new document |
+| `page.navigated` | `{tab, url, same_document}`: the top frame committed (`same_document` for history API changes) |
 | `page.loaded` | `{tab, url, title}`: the top frame finished loading |
+| `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `opened` |
 | `tab.closed` | `{tab}` |
-| `dialog.opened` | `{tab, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
-| `filechooser.opened` | `{tab, ref, multiple}`: answer with `files.set` (only while the debugger is attached) |
+| `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
+| `filechooser.opened` | `{tab, chooser, multiple}`: answer with `files.set {chooser}` (only while attached) |
+| `debugger.detached` | `{tab, reason}`: e.g. the user cancelled, the tab closed |
 | `download.finished` | `{id, url, path, bytes, mime}` |
 | `download.failed` | `{id, url, error}` |
 
-Page events go to the connections of the session that owns or claimed the tab; download events to every
-connection. All carry `untrusted: true`.
+Every event has `seq`, increasing per host. Page and tab events go to connections of the session holding
+the tab; download events to every connection. All carry `untrusted: true` where they hold page text.
 
 ## Host ↔ extension
 
 The host forwards requests as `{id, method, params, session}` with its own numeric ids, and the extension
-answers `{id, result | error}` or sends `{event, params}`. Two methods exist only on this hop:
+answers `{id, result | error}` or sends `{event, params}` (the host adds `seq`). Methods only on this hop:
 
-- `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local` (see
-  architecture.md, Identity).
-- `policy.set {allow, block, idle_detach}` → `{}`: sent once after identity, and again if the config changes.
-- `ping` → `{}`: the host's 20 s heartbeat, which keeps the service worker from going idle.
+- `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local`.
+- `policy.set {allow, block, upload_dirs, idle_detach}` → `{}`: sent after identity, before any client
+  request is forwarded.
+- `ping` → `{}`: the host's 20 s heartbeat, which keeps the service worker from going idle. Doesn't count as
+  page work.

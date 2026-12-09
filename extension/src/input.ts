@@ -260,7 +260,7 @@ export function press(tab: number, session: string, p: P) {
 
 // Date, time, colour and range inputs don't take typed text the same way everywhere: their value is set.
 const PREP = `function() {
-  if (this.tagName === 'INPUT' && ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'].includes(this.type)) return {kind: 'value'};
+  if (valued(this)) return {kind: 'value'};
   const b = box(this);
   if (!b || !(plain(b) || b.isContentEditable)) return {kind: null};
   return {kind: plain(b) ? 'plain' : 'rich', password: b.tagName === 'INPUT' && b.type === 'password', before: read(b)};
@@ -292,16 +292,17 @@ const CARET = `function(replace) {
   const s = getSelection(); s.removeAllRanges(); s.addRange(r);
 }`;
 
-// The native setter (the page can't have changed it in this world), then the events a person's edit fires.
-// A value the field doesn't take (it would clean it up into something else) is put back and refused.
+// The native setter (the page can't have changed it in this world), then the events a person's edit fires,
+// then what the field holds after the page's handlers. A value the field doesn't take (it would clean it up
+// into something else) is put back and refused.
 const SET_VALUE = (holds: string) => `function(text) {
   if (!${holds}) return {changed: true};
   const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'), before = this.value;
   d.set.call(this, text);
   if (this.value !== text) { d.set.call(this, before); return {refused: true}; }
-  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
   this.dispatchEvent(new Event('change', {bubbles: true}));
-  return {};
+  return {now: this.value};
 }`;
 
 /** input.type on a date, time, colour or range input: the value is set, in the field's own format. */
@@ -315,7 +316,9 @@ async function setValue(tab: number, session: string, t: el.Target, p: P, sent: 
     const r = await el.callOn(tab, t, SET_VALUE(armed.holds), [p.text]);
     if (r.changed) changedBefore(p.expect !== undefined);
     if (r.refused) fail("bad_request", "the field doesn't take that value: dates go as 2024-12-31, times as 13:45, months as 2024-12, weeks as 2024-W52, colours as #12ab34, ranges as a number in range", "no");
-    return await finish(tab, session, w, { check: "ok" });
+    const result: Record<string, unknown> = { check: r.now === p.text ? "ok" : "differs" };
+    if (r.now !== p.text) result.value = r.now; // the page's handlers changed it
+    return await finish(tab, session, w, result);
   } finally {
     w.stop();
     void armed?.off();
@@ -430,19 +433,16 @@ export function type(tab: number, session: string, p: P) {
 export function drag(tab: number, session: string, p: P) {
   const byPoint = p.to === undefined && typeof p.to_x === "number" && typeof p.to_y === "number";
   if (!byPoint && p.to === undefined) fail("bad_request", "input.drag needs to (a ref) or to_x and to_y");
+  const hadExpect = p.expect !== undefined;
   return acting(async (sent) => {
     const fs = await el.frames(tab);
     const src = await el.resolve(tab, p.ref, fs);
     const dst = byPoint ? null : await el.resolve(tab, p.to, fs);
     await el.checkExpect(tab, p.expect, src, fs);
-    let to = dst ? await el.aim(tab, dst) : { x: p.to_x, y: p.to_y };
+    let to = dst ? await el.aim(tab, dst) : { x: p.to_x as number, y: p.to_y as number, sx: 0, sy: 0 };
     if (!dst) await el.frameAt(tab, fs, to.x, to.y);
     const from = await el.aim(tab, src);
-    if (dst) {
-      const v = await el.visiblePoint(tab, dst);
-      to = v;
-      if (!(await el.hits(tab, dst, v.x + v.sx, v.y + v.sy))) fail("not_hit", "the element and the drop target aren't both on screen, or the target is covered", "no");
-    }
+    if (dst) to = await el.visiblePoint(tab, dst);
     const w = await watch(tab);
     let armed: el.Armed | null = null;
     let data: unknown = null;
@@ -452,28 +452,51 @@ export function drag(tab: number, session: string, p: P) {
     let down = false;
     const mouse = (type: string, x: number, y: number, extra: object = {}) =>
       dispatch(tab, "Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: down ? 1 : 0, ...extra });
+    // Before any input goes out, and again before the drop (the page's dragstart may have changed things):
+    // both elements still in their documents and frames allowed, the guards holding, the target still there.
+    const check = async (whenSent: boolean) => {
+      const now = await el.gate(tab, session, src);
+      if (dst) await el.gate(tab, session, dst);
+      if (whenSent && !(await el.inFrame(tab, src.frame, `function() { return ${armed!.holds}; }`))) {
+        if (hadExpect) fail("expect_failed", "the element or the guarded field changed during the drag; it was let go where it started", "unknown", { guard: "changed" });
+        fail("stale_ref", "the element changed during the drag; it was let go where it started: take a new snapshot", "unknown");
+      }
+      if (dst && !(await el.hits(tab, dst, to.x + to.sx, to.y + to.sy))) {
+        fail("not_hit", "the drop target isn't on screen with the element, or something covers it", whenSent ? "unknown" : "no");
+      }
+      if (!dst) await el.frameAt(tab, now, to.x, to.y);
+      return now;
+    };
     try {
       armed = await el.arm(tab, session, src, p.expect, { types: ["pointerdown", "mousedown"] });
+      let now = await check(false);
       await el.send(tab, "Input.setInterceptDrags", { enabled: true });
       sent();
       if (!(await mouse("mouseMoved", from.x, from.y))) return await finish(tab, session, w, { delivered: false });
       down = true;
       if (!(await mouse("mousePressed", from.x, from.y, { clickCount: 1 }))) return await finish(tab, session, w, { delivered: false });
-      const delivered = await pressed(armed, p.expect !== undefined);
-      for (let i = 1; i <= 8 && delivered; i++) {
-        if (!(await mouse("mouseMoved", from.x + ((to.x - from.x) * i) / 8, from.y + ((to.y - from.y) * i) / 8))) break;
+      if (!(await pressed(armed, hadExpect))) return await finish(tab, session, w, { delivered: false });
+      for (let i = 1; i <= 8; i++) {
+        const x = from.x + ((to.x - from.x) * i) / 8, y = from.y + ((to.y - from.y) * i) / 8;
+        await el.frameAt(tab, now, x, y); // every point the pointer passes is in a frame abu may act in
+        if (!(await mouse("mouseMoved", x, y))) break;
         await el.sleep(16);
       }
-      for (let i = 0; i < 5 && !data && delivered; i++) await el.sleep(20);
+      for (let i = 0; i < 5 && !data; i++) await el.sleep(20);
+      now = await check(true);
       if (data) {
         for (const type of ["dragEnter", "dragOver", "drop"]) await el.send(tab, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
       }
       down = false;
       await mouse("mouseReleased", to.x, to.y, { clickCount: 1 });
-      return await finish(tab, session, w, { delivered, html_drag: Boolean(data) });
+      return await finish(tab, session, w, { delivered: true, html_drag: Boolean(data) });
     } finally {
       unlisten();
-      if (down) void cdp(tab, "Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1 }).catch(() => {});
+      if (down) {
+        // stopped midway: nothing is dropped, and the press ends where it began
+        if (data) void cdp(tab, "Input.dispatchDragEvent", { type: "dragCancel", x: from.x, y: from.y, data }).catch(() => {});
+        void cdp(tab, "Input.dispatchMouseEvent", { type: "mouseReleased", x: from.x, y: from.y, button: "left", buttons: 0, clickCount: 1 }).catch(() => {});
+      }
       void cdp(tab, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
       w.stop();
       void armed?.off();
@@ -553,7 +576,7 @@ const SELECT = (holds: string) => `function(values) {
   if (!this.multiple && pick.length !== 1) return {error: 'single'};
   if (this.multiple) opts.forEach(o => { o.selected = pick.includes(o); });
   else pick[0].selected = true;
-  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
   this.dispatchEvent(new Event('change', {bubbles: true}));
   return {selected: [...this.selectedOptions].map(o => o.label)};
 }`;

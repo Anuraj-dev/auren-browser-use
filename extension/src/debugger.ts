@@ -15,6 +15,9 @@ const cancelled = new Set<number>();
 // Attachments Chrome dropped while abu was using them (not the user's Cancel): page work re-attaches.
 const lost = new Set<number>();
 const reattaching = new Map<number, Promise<void>>();
+// Bumped whenever abu itself lets go of a tab (turn.end, idle, timeout): a recovery under way stops then.
+const epochs = new Map<number, number>();
+const epoch = (tab: number) => epochs.get(tab) ?? 0;
 const turns = new Map<string, Set<number>>();
 const idle = new Map<number, ReturnType<typeof setTimeout>>();
 const dialogs = new Map<number, { id: string; type: string }>();
@@ -42,7 +45,8 @@ const journal = () => chrome.storage.session.set({ debugJournal: [...attached], 
 // (QuillBot, Grammarly and the like put their panels in such frames).
 const FOREIGN = /of different extension/i;
 const GONE = /not attached|detached while handling|of different extension/i;
-// Commands that may have reached the page when their attachment went away mid-command: never sent twice.
+// Commands that act on the page: never sent again after the attachment changed under them (the page may be
+// another document by then, unchecked), only re-attached for what follows.
 const ACTS = /^(Input\.|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog)$|DOM\.setFileInputFiles$|Runtime\.(evaluate|callFunctionOn)$)/;
 const foreign = (method: string, detail: string): never =>
   fail("extension_frame", "another extension has a frame in this page, and Chrome doesn't let abu debug a page while it does: try again, or turn that extension off for this site", undefined, { method, detail, untrusted: true });
@@ -80,9 +84,12 @@ export async function cdp<T = any>(tab: number, method: string, params: object =
       refuseIfCancelled(tab);
       if (lost.has(tab) && retries > 0) {
         // Chrome keeps dropping it while the other extension's frame loads: wait a little longer each time.
+        const e = epoch(tab);
         await new Promise((r) => setTimeout(r, Math.min(1000, 100 * 2 ** (5 - retries))));
-        await reattach(tab);
-        if (/not attached/i.test(msg) || !ACTS.test(method)) return cdp(tab, method, params, ms, retries - 1);
+        if (epoch(tab) === e && lost.has(tab)) {
+          await reattach(tab);
+          if (!ACTS.test(method)) return cdp(tab, method, params, ms, retries - 1);
+        }
       }
       if (FOREIGN.test(msg)) foreign(method, msg.slice(0, 300));
     }
@@ -94,7 +101,8 @@ export async function cdp<T = any>(tab: number, method: string, params: object =
 
 /** Re-makes an attachment Chrome dropped (one at a time per tab). */
 function reattach(tab: number): Promise<void> {
-  if (!reattaching.has(tab)) reattaching.set(tab, connect(tab).then(() => touch(tab)).finally(() => reattaching.delete(tab)));
+  const e = epoch(tab);
+  if (!reattaching.has(tab)) reattaching.set(tab, connect(tab, () => epoch(tab) === e).then(() => touch(tab)).finally(() => reattaching.delete(tab)));
   return reattaching.get(tab)!;
 }
 
@@ -120,9 +128,10 @@ const refuseIfCancelled = (tab: number) => {
  * refuses or drops the attachment, so that is tried again for about 3 s; a frame that stays makes the page
  * one abu can't work on (`extension_frame`).
  */
-async function connect(tab: number): Promise<void> {
+async function connect(tab: number, wanted = () => true): Promise<void> {
   for (let i = 0; ; i++) {
     refuseIfCancelled(tab);
+    if (!wanted()) fail("cdp_error", "abu let go of the tab while re-attaching", undefined, { method: "attach", detail: "let go" });
     try {
       return await connectOnce(tab);
     } catch (e) {
@@ -164,7 +173,7 @@ async function connectOnce(tab: number, again = false): Promise<void> {
       if (!attached.has(tab)) fail("cdp_error", "the debugger went away while attaching", undefined, { method, detail: "detached" });
     }
   } catch (e) {
-    await detach(tab);
+    await drop(tab);
     refuseIfCancelled(tab);
     throw e;
   }
@@ -193,9 +202,15 @@ function forget(tab: number) {
   for (const [k, c] of choosers) if (c.tab === tab) choosers.delete(k);
 }
 
+/** abu lets go of the tab: any recovery under way stops. */
 async function detach(tab: number): Promise<boolean> {
-  forget(tab);
+  epochs.set(tab, epoch(tab) + 1);
   lost.delete(tab);
+  return drop(tab);
+}
+
+async function drop(tab: number): Promise<boolean> {
+  forget(tab);
   if (!attached.delete(tab)) return false;
   await journal();
   await chrome.debugger.detach({ tabId: tab }).catch(() => {});

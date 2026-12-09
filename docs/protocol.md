@@ -121,6 +121,7 @@ over MCP as `activate`: a tab that doesn't draw (its window hidden) can be scree
 `{url, title, snapshot, revision, refs, truncated, loading?, found?, untrusted: true}`. `refs` maps each ref
 shown to `{role, name}`. Waits up to 10 s for a page that is still loading (its navigation not committed, or
 its document not parsed); `loading: true` if it still was. Becomes the session's baseline for diffs, except:
+- A snapshot never hands out more refs than a tab keeps (5,000): past that it's `truncated`.
 - `find`: only the lines holding this text (any case), each with the row, list item, article, tree item or
   option around it and the lines above it; `found` counts the matches (at most 200). Looks through the
   whole page, whatever `max_chars` says (that cuts what's returned).
@@ -160,6 +161,7 @@ while it's captured; one that doesn't draw within 10 s (a hidden or minimized wi
 **`page.wait`** `{tab, text, gone?: false, seconds?: 10}` → `{met, observation, untrusted: true}`. Waits
 until `text` shows in the page as a snapshot would show it (`gone`: until it doesn't), checking every
 250 ms, for at most `seconds` (60 at most). `met` says whether it happened; the observation is what changed.
+`gone` is met only by a search that looked through the whole page.
 
 **`page.eval`** `{tab, expression}` → `{value, untrusted: true}`. Main world, `returnByValue`,
 `awaitPromise`; an exception is `cdp_error` with details in `error.data`. For trusted code only; not offered
@@ -197,8 +199,10 @@ plus the text); `lines` it holds it with line breaks joined; `differs` it
 holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
 presses Enter once in that field, only if `check` is `ok`. Date, time, month, week, colour and range inputs
 take their value instead, in the field's own format (`2024-12-31`, `13:45`, `2024-12-31T13:45`, `2024-12`,
-`2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`;
-a value the field doesn't take is `bad_request` (`applied: "no"`); `replace` and `submit` don't apply.
+`2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`,
+then read back (`differs` with `value` if the page's handlers changed it); a value the field doesn't take is
+`bad_request` (`applied: "no"`); `replace` and `submit` don't apply. `page.inspect` and `expect.value` read
+these fields' values too.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
 `"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
@@ -215,6 +219,10 @@ option's value or its label; `selected` lists labels; no match is `bad_request` 
 observation}`. Presses on `ref`, moves to the drop target in steps and lets go there. An HTML drag the page
 starts is caught (`Input.setInterceptDrags`) and dropped with its data (`html_drag: true`); a drag run on
 pointer events gets the moves. Both must be on screen together (`not_hit`). `to_x`, `to_y` as for clicks.
+Every point the pointer passes must be in a frame the site lists allow. Right before the drop, the guards,
+both elements' documents and the target under the drop point are checked again; if one fails nothing is
+dropped, the press is let go where it started, and the error says `applied: "unknown"` (the page saw a drag
+start).
 
 ### Files, dialogs, downloads
 

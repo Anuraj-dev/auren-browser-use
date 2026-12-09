@@ -243,6 +243,11 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
     let ref: string | undefined;
     if (l.shown !== undefined) {
       const name = l.label ?? "";
+      // a snapshot never hands out more refs than a tab keeps (its first ones would be stale already)
+      if (l.mint && Object.keys(shownRefs).length >= refs.MAX_REFS) {
+        truncated = true;
+        break;
+      }
       ref = l.mint ? m.ref(l.mint.frame.id, l.mint.frame.loaderId, l.mint.back, l.mint.role, name, l.shown) : undefined;
       s = `- ${l.shown}${name ? " " + q(cut(flat(name), 150)) : ""}${ref ? ` [ref=${ref}]` : ""}${s}`;
     }

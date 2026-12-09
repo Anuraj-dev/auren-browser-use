@@ -5,6 +5,8 @@
 <label>Alarm <input id=time type=time></label>
 <label>Accent <input id=color type=color value="#000000"></label>
 <label>Volume <input id=range type=range min=0 max=100 value=10></label>
+<label>Limited <input id=limited type=range min=0 max=100 value=10></label>
+<div id=shadowdate></div>
 <select multiple aria-label="Toppings"><option>Cheese</option><option>Olives</option></select>
 <div id=open></div>
 <div id=closed></div>
@@ -12,6 +14,12 @@
 <script>
   const log = [];
   for (const id of ["date", "time", "color", "range"]) document.getElementById(id).addEventListener("change", (e) => log.push(id + "=" + e.target.value));
+  limited.addEventListener("input", () => { if (+limited.value > 50) limited.value = 50; });   // the page caps it
+  const sd = document.createElement("input");
+  sd.type = "date";
+  sd.setAttribute("aria-label", "Shadow date");
+  document.getElementById("shadowdate").attachShadow({ mode: "open" }).append(sd);
+  document.addEventListener("input", (e) => e.composedPath()[0] === sd && log.push("doc-input=" + sd.value));
   for (const mode of ["open", "closed"]) {
     const b = document.createElement("button");
     b.textContent = mode + " shadow button";
@@ -25,4 +33,5 @@
   target.addEventListener("mousemove", () => (target.style.visibility = "hidden"));
   target.onclick = () => log.push("swap:target");
   root.getElementById("decoy").onclick = () => log.push("swap:decoy");
+  document.getElementById("swap").addEventListener("pointerdown", () => log.push("swap:host"), true);   // capture, on the host
 </script>

@@ -3,6 +3,8 @@
 <h1>Drag</h1>
 <div id=card draggable=true role=button aria-label="Card" style="width:80px;height:40px;background:#ccf">Card</div>
 <div id=bin role=region aria-label="Bin" style="width:160px;height:80px;margin-top:20px;border:2px dashed #888">Bin</div>
+<div id=trick draggable=true role=button aria-label="Trick card" style="width:80px;height:40px;background:#fcc;margin-top:10px">Trick</div>
+<div id=bin2 role=region aria-label="Second bin" style="width:160px;height:60px;margin-top:10px;border:2px dashed #888">Second bin</div>
 <div style="position:relative;width:300px;height:30px;margin-top:20px;background:#eee">
   <div id=knob role=slider aria-label="Knob" aria-valuenow=0 style="position:absolute;left:0;width:20px;height:30px;background:#393"></div>
 </div>
@@ -13,6 +15,12 @@
   card.ondragstart = (e) => e.dataTransfer.setData("text/plain", "card");
   bin.ondragover = (e) => e.preventDefault();
   bin.ondrop = (e) => { e.preventDefault(); log.push("dropped:" + e.dataTransfer.getData("text/plain")); };
+  // The page swaps the drop target out from under the drag.
+  trick.ondragstart = (e) => { e.dataTransfer.setData("text/plain", "trick"); bin2.style.visibility = "hidden"; };
+  bin2.ondragover = (e) => e.preventDefault();
+  bin2.ondrop = (e) => { e.preventDefault(); log.push("dropped2:" + e.dataTransfer.getData("text/plain")); };
+  document.addEventListener("dragover", (e) => e.preventDefault());
+  document.addEventListener("drop", (e) => { e.preventDefault(); if (e.target !== bin && e.target !== bin2) log.push("dropped-elsewhere"); });
   // A slider run on pointer events, as libraries do.
   let start = null;
   knob.onpointerdown = (e) => { start = e.clientX - knob.offsetLeft; knob.setPointerCapture(e.pointerId); };

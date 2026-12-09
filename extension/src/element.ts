@@ -132,7 +132,10 @@ const box = el => {
   if (a && within(el, a) && takes(a)) return a;
   return [...el.querySelectorAll('input, textarea, [contenteditable]:not([contenteditable=false])')].find(takes) || el;
 };
-const read = el => plain(el) ? el.value : el.isContentEditable ? el.innerText : null;
+// Date, time, colour and range inputs: their value is set whole (input.type), and read like a text field's.
+const VALUED = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'];
+const valued = el => el.tagName === 'INPUT' && VALUED.includes(el.type);
+const read = el => plain(el) || valued(el) ? el.value : el.isContentEditable ? el.innerText : null;
 const canon = s => String(s).replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/[\u2018\u2019\u201a\u201b]/g, "'")
   .replace(/[\u201c\u201d\u201e\u201f]/g, '"').replace(/[^\S\n]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
 const TEXT_FIELDS = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox])'
@@ -312,16 +315,27 @@ const ARM = String.raw`function(field, g) {
   const holds = () => print() === f0 && urlOk() && valueOk() && formOk();
   const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, holds};
   const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
-  // A listener on window doesn't see into closed shadow roots: each closed root on the way to the element
-  // gets one too. Level i sees the host of the next closed root down (the innermost sees the element) and
-  // stops what lands elsewhere; the innermost counts what reaches the element.
+  // A listener on window doesn't see into closed shadow roots, so the window one asks the innermost closed
+  // root (abu holds it) what the pointer is over or where the focus is, and stops a stray event before any
+  // page handler gets it. Each closed root gets a listener too: level i sees the host of the next closed
+  // root down (the innermost sees the element), and the innermost counts what reaches the element.
   const roots = [];
   for (let r = el.getRootNode(); r instanceof ShadowRoot; r = r.host.getRootNode()) if (r.mode !== 'open') roots.unshift(r);
+  const reaches = e => {
+    const inner = roots[roots.length - 1];
+    if (MOUSE.test(e.type)) { const h = inner.elementFromPoint(e.clientX, e.clientY); return !!h && within(el, h); }
+    if (!g.focus) return true;
+    let a = inner.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    const b = box(el);
+    return !!a && (within(el, a) || (!!b && within(b, a)));
+  };
   const on = (e, i) => {
     // detail 0: a click the browser made itself (Enter submitting a form): the key that caused it was checked
     if (!e.isTrusted || (e.type === 'click' && e.detail === 0)) return;
     const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); st.blocked++; };
     if (!holds()) { st.changed = true; return stop(); }
+    if (i === 0 && roots.length && !reaches(e)) { st.stray++; return stop(); }
     const path = e.composedPath(), inner = i === roots.length, anchor = inner ? el : roots[i].host;
     if (MOUSE.test(e.type)) {
       if (!path.includes(anchor)) { st.stray++; return stop(); }
@@ -469,7 +483,7 @@ export async function facts(tab: number, t: Target) {
       el.form && el.form.getAttribute('role'), el.form && el.form.getAttribute('action')].filter(Boolean).join(' ').toLowerCase();
     const search = el.type === 'search' || /\\b(search|searchbox|query|find)\\b/.test(words) || el.name === 'q' || !!el.closest('[role=search]');
     const value = el.tagName === 'SELECT' ? [...el.selectedOptions].map(o => o.label).join(', ') : read(el);
-    return {editable: plain(el) || el.isContentEditable || el.getAttribute('role') === 'textbox', search, value,
+    return {editable: plain(el) || valued(el) || el.isContentEditable || el.getAttribute('role') === 'textbox', search, value,
       password: el.tagName === 'INPUT' && el.type === 'password'};
   }`);
   if (t.role === "searchbox") f.search = true;

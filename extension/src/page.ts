@@ -123,7 +123,9 @@ export async function wait(tab: number, session: string, p: P) {
   for (;;) {
     await el.gate(tab, session);
     const snap = await read(tab, { interactive: false, max_chars: 100, find: p.text.trim() });
-    if (snap && (snap.found ?? 0) > 0 !== (p.gone === true)) met = true;
+    const seen = (snap?.found ?? 0) > 0;
+    // gone needs the whole page looked through: a search that stopped early proves nothing
+    if (snap && (p.gone === true ? !seen && !snap.truncated : seen)) met = true;
     if (met || Date.now() >= end) break;
     await el.sleep(250);
   }

@@ -13,7 +13,7 @@ export interface Ref {
   shown: string; // the role the snapshot shows (e.g. "clickable" for a generic with a click handler)
 }
 
-const MAX_REFS = 5000;
+export const MAX_REFS = 5000;
 const maps = new Map<number, { byKey: Map<string, Ref>; byRef: Map<string, Ref> }>();
 let counters: Promise<Record<string, number>> | null = null; // one object for every tab, loaded once
 

@@ -223,7 +223,9 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
   says `mcp_coordinates = true` (for canvases), and still only in frames the site lists allow.
 - **Other extensions' frames.** Chrome drops an extension's debugger from a page while a frame of another
   extension loads in it, and refuses to attach while one is there. abu re-attaches (for about 3 s) and
-  sends again only commands that can't have reached the page; a frame that stays is `extension_frame`.
+  sends reads again; a command that acts on the page is never sent again (the page may be another document
+  by then, unchecked), the action fails instead. A recovery stops when abu lets go of the tab (`turn.end`,
+  idle, timeout). A frame that stays is `extension_frame`.
   abu never removes another extension's frame.
 - **User wins.** If the user cancels the debugger (the bar's Cancel), the tab refuses page work with
   `user_cancelled` until the session's next `turn.end`. If DevTools or another extension holds the tab, it's

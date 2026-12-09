@@ -166,6 +166,23 @@ Tests: e2e `test_bench.py` (9; 7 fail on the old extension, the closed-tab event
 don't depend on it), with a fixture extension that puts frames in pages. 43 e2e (3 full runs in a row) and
 73 Rust tests pass; the QuillBot repro passes 6/6 on the final build.
 
+### Bench round review (Codex xhigh), 9 findings (3 P1)
+All confirmed by me and fixed; tests fail without the fix where a page can show it.
+- #1 P1 a command that acts was sent again after a re-attach, without the policy and guard checks of the
+  page it now lands on: acting commands are never re-sent, only reads.
+- #2 P1 drag dropped without checking again after the page's dragstart: guards, both documents and the
+  target are checked right before the drop, every point the pointer passes must be in an allowed frame, and
+  a failed check cancels at the start. Test: the page hides the target on dragstart.
+- #3 P1 an event into a closed shadow root passed the window guard and reached the page's capture handlers
+  before the root's own listener stopped it: the window listener asks the closed root (held by abu) where the
+  pointer or focus is. Test: a pointerdown capture handler on the host.
+- #4 recovery could re-attach after turn.end: abu letting go stops it (an epoch per tab).
+- #5 a snapshot could hand out more refs than a tab keeps (5,000): it's truncated there.
+- #6 value fields said ok after the page's handler changed the value: read back, `differs`.
+- #7 the `input` event for value fields and selects wasn't composed: now it crosses shadow roots.
+- #8 value fields read as null in inspect and expect.value: they're read.
+- #9 `wait` with `gone` took a search that stopped early as proof: not any more.
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

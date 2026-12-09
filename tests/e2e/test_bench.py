@@ -43,7 +43,7 @@ class Bench(unittest.TestCase):
         # the guard still sees inside the closed root: a press that lands on something else there is stopped
         e = self.fails("not_hit", "input.click", tab=tab, ref=ref(text, "button", "swap button"))
         self.assertEqual(e.applied, "unknown")
-        self.assertFalse([x for x in self.log(tab) if x.startswith("swap")])
+        self.assertFalse([x for x in self.log(tab) if x.startswith("swap")])    # not even the host's capture handler
 
         # one line per date, time or colour field, no doubled names from Chrome's own parts inside
         self.assertNotRegex(text, r'"(\w+) \1"')
@@ -52,6 +52,14 @@ class Bench(unittest.TestCase):
             r = self.c.call("input.type", tab=tab, ref=ref(text, role, name), text=value)
             self.assertEqual(r["check"], "ok")
         self.assertEqual(self.log(tab)[-4:], ["date=2024-12-25", "time=13:45", "color=#12ab34", "range=40"])
+        r = self.c.call("input.type", tab=tab, ref=ref(text, "slider", "Limited"), text="80")
+        self.assertEqual((r["check"], r["value"]), ("differs", "50"))              # the page's handler capped it
+        self.c.call("input.type", tab=tab, ref=ref(text, "Date", "Shadow date"), text="2025-01-02")
+        self.assertEqual(self.log(tab)[-1], "doc-input=2025-01-02")               # the input event left the shadow root
+        date = ref(text, "Date", "Birthday")
+        self.assertEqual(self.c.call("page.inspect", tab=tab, ref=date)["value"], "2024-12-25")
+        self.c.call("input.click", tab=tab, ref=ref(text, "button", "open shadow button"), expect={"field": date, "value": "2024-12-25"})
+        self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "open shadow button"), expect={"field": date, "value": "2024-12-26"})
         e = self.fails("bad_request", "input.type", tab=tab, ref=ref(text, "Date", "Birthday"), text="tomorrow")
         self.assertEqual(e.applied, "no")
         self.assertEqual(self.c.call("page.eval", tab=tab, expression="date.value")["value"], "2024-12-25")
@@ -71,6 +79,13 @@ class Bench(unittest.TestCase):
         self.assertTrue(any('"INV-1400"' in x for x in lines) and any('"$1400.00"' in x for x in lines), lines)
         self.c.call("input.click", tab=tab, ref=ref(found["snapshot"], "button", "Pay"))
         self.assertEqual(self.log(tab), ["INV-1400"])
+
+    def test_no_more_refs_than_a_tab_keeps(self):
+        tab, s = self.open("buttons.html", interactive=True, max_chars=1_000_000)
+        self.assertTrue(s["truncated"])
+        self.assertEqual(len(s["refs"]), 5000)
+        first = ref(s["snapshot"], "button", "B1")
+        self.assertEqual(self.c.call("page.inspect", tab=tab, ref=first)["name"], "B1")
 
     def test_action_on_an_animated_page_settles_quickly(self):
         tab, s = self.open("animated.html")
@@ -100,7 +115,11 @@ class Bench(unittest.TestCase):
         log = self.log(tab)
         self.assertEqual(log[0], "dropped:card")
         self.assertGreater(int(log[1].split(":")[1]), 200)          # the knob followed the pointer to the goal
-        rect = self.c.call("page.eval", tab=tab, expression="(r => [r.left, r.top])(cv.getBoundingClientRect())")["value"]
+        e = self.fails("not_hit", "input.drag", tab=tab, ref=ref(text, "button", "Trick card"), to=ref(text, "region", "Second bin"))
+        self.assertEqual(e.applied, "unknown")
+        time.sleep(0.3)
+        self.assertEqual(self.log(tab), log)                         # dropped nowhere
+        rect = self.c.call("page.eval", tab=tab, expression="cv.scrollIntoView(), (r => [r.left, r.top])(cv.getBoundingClientRect())")["value"]
         self.c.call("input.click", tab=tab, x=rect[0] + 170, y=rect[1] + 50)
         self.assertEqual(self.log(tab)[-1], "canvas:true")
 

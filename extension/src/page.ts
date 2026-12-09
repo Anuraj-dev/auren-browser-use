@@ -9,6 +9,7 @@ import { baseline, DEFAULT, observe, settle, take, watch } from "./observe";
 import { allows } from "./policy";
 import { inTab } from "./queue";
 import * as refs from "./refs";
+import { read } from "./snapshot";
 import * as tabs from "./tabs";
 
 type P = Record<string, any>;
@@ -67,11 +68,66 @@ export function navigate(tab: number, session: string, p: P) {
   });
 }
 
+/** Waits up to 10 s for the tab's navigation to commit and its document to be parsed; false if it didn't. */
+async function ready(tab: number): Promise<boolean> {
+  const end = Date.now() + 10_000;
+  for (;;) {
+    const t = await chrome.tabs.get(tab).catch(() => fail("no_tab", "there is no tab with that id (it was closed)"));
+    if (!t.pendingUrl) {
+      if (t.status === "complete") return true;
+      const state = await el.inFrame(tab, el.mainFrame(await el.frames(tab)), "function() { return document.readyState; }").catch((e) => {
+        if (e.code === "dialog_open") throw e;
+        return "loading";
+      });
+      if (state !== "loading") return true;
+    }
+    if (Date.now() >= end) return false;
+    await el.sleep(100);
+  }
+}
+
+/**
+ * The page as text, once it's loaded (else `loading: true`). A whole-page snapshot becomes the session's
+ * baseline; one scoped to `ref` or filtered by `find` doesn't (its refs work all the same).
+ */
 export async function snapshot(tab: number, session: string, p: P) {
   const max = p.max_chars ?? DEFAULT.max_chars;
   if (typeof max !== "number" || !(max >= 100)) fail("bad_request", "max_chars must be a number of at least 100");
-  const { snap, revision } = await take(session, tab, { interactive: p.interactive === true, max_chars: Math.floor(max) });
-  return { ...(await page(tab)), snapshot: snap.text, revision, refs: snap.refs, truncated: snap.truncated, untrusted: true };
+  if (p.find !== undefined && (typeof p.find !== "string" || !p.find.trim())) fail("bad_request", "find must be some text");
+  const opts = { interactive: p.interactive === true, max_chars: Math.floor(max) };
+  const loaded = await ready(tab);
+  await el.gate(tab, session); // what committed meanwhile may be another site
+  const meta = async () => ({ ...(await page(tab)), ...(loaded ? {} : { loading: true }) });
+  if (p.ref === undefined && p.find === undefined) {
+    const { snap, revision } = await take(session, tab, opts);
+    return { ...(await meta()), snapshot: snap.text, revision, refs: snap.refs, truncated: snap.truncated, untrusted: true };
+  }
+  const scope = p.ref !== undefined ? await el.resolve(tab, p.ref) : undefined;
+  const part = { ...opts, find: p.find?.trim(), scope: scope && { frameId: scope.frameId, backendNodeId: scope.backendNodeId } };
+  const snap = (await read(tab, part)) ?? el.navigated();
+  const out: Record<string, unknown> = { ...(await meta()), snapshot: snap.text, revision: null, refs: snap.refs, truncated: snap.truncated, untrusted: true };
+  if (snap.found !== undefined) out.found = snap.found;
+  return out;
+}
+
+/**
+ * Waits (up to `seconds`, default 10, at most 60) until `text` shows in the page (`gone`: until it doesn't),
+ * as a snapshot would show it. `met` says whether it did; the observation is what changed meanwhile.
+ */
+export async function wait(tab: number, session: string, p: P) {
+  if (typeof p.text !== "string" || !p.text.trim()) fail("bad_request", "page.wait needs text");
+  const seconds = p.seconds ?? 10;
+  if (typeof seconds !== "number" || !(seconds > 0 && seconds <= 60)) fail("bad_request", "seconds must be a number above 0 and at most 60");
+  const end = Date.now() + seconds * 1000;
+  let met = false;
+  for (;;) {
+    await el.gate(tab, session);
+    const snap = await read(tab, { interactive: false, max_chars: 100, find: p.text.trim() });
+    if (snap && (snap.found ?? 0) > 0 !== (p.gone === true)) met = true;
+    if (met || Date.now() >= end) break;
+    await el.sleep(250);
+  }
+  return { met, observation: await observe(session, tab, met), untrusted: true };
 }
 
 export async function inspect(tab: number, _session: string, p: P) {
@@ -92,13 +148,25 @@ function base64(buf: ArrayBuffer): string {
   return btoa(s);
 }
 
-/** The viewport as an image, at most 4096 px on its long side; `labels` draws the last snapshot's refs on it. */
+/**
+ * The viewport as an image, at most 4096 px on its long side; `labels` draws the last snapshot's refs on it.
+ * The tab is kept drawing meanwhile (element.live), and a capture that takes over 10 s fails rather than hang.
+ */
 export async function screenshot(tab: number, session: string, p: P) {
   const format = p.format ?? "png";
   if (format !== "png" && format !== "jpeg") fail("bad_request", "format must be png or jpeg");
   const quality = Math.max(0, Math.min(100, Number(p.quality ?? 80)));
   const doc = el.mainFrame(await el.gate(tab, session)).loaderId;
-  const shot = await el.send(tab, "Page.captureScreenshot", format === "jpeg" ? { format, quality } : { format });
+  const stop = await el.live(tab);
+  let shot: { data: string };
+  try {
+    shot = await el.send(tab, "Page.captureScreenshot", format === "jpeg" ? { format, quality } : { format }, 10_000);
+  } catch (e: any) {
+    if (e?.code === "timeout") fail("timeout", "the tab didn't draw in 10 s: its window may be hidden or minimized; activate the tab or show its window, then try again");
+    throw e;
+  } finally {
+    await stop();
+  }
   await sameDocument(tab, session, doc);
   const mime = `image/${format}`;
   const bitmap = await createImageBitmap(await (await fetch(`data:${mime};base64,${shot.data}`)).blob());
@@ -127,6 +195,9 @@ async function draw(tab: number, session: string, p: P, data: string, mime: stri
     const k = W / vp.clientWidth;
     g.font = `bold ${Math.round(11 * k)}px sans-serif`;
     g.lineWidth = Math.max(1, k);
+    const placed: number[][] = [];
+    const free = ([x, y, w, h]: number[]) => x >= 0 && y >= 0 && x + w <= W && y + h <= H &&
+      placed.every(([a, b, c, d]) => x + w <= a || a + c <= x || y + h <= b || b + d <= y);
     for (const ref of Object.keys(b.refs)) {
       const r = refs.lookup(tab, ref);
       const q = r && (await el.send(tab, "DOM.getContentQuads", { backendNodeId: r.backendNodeId }).catch(() => null));
@@ -137,8 +208,11 @@ async function draw(tab: number, session: string, p: P, data: string, mime: stri
       if (x + w < 0 || y + h < 0 || x > W || y > H) continue;
       g.strokeStyle = "#d6125a";
       g.strokeRect(x, y, w, h);
-      const tw = g.measureText(ref).width + 4 * k, th = 14 * k;
-      const lx = Math.max(0, Math.min(x, W - tw)), ly = y - th >= 0 ? y - th : Math.max(0, y);
+      // Beside the box first (text is mostly at its left), then at its right edge, above it, at its corner.
+      const tw = g.measureText(ref).width + 4 * k, th = 14 * k, mid = y + (h - th) / 2;
+      const spots = [[x + w + 2 * k, mid], [x + w - tw, mid], [x, y - th], [x, y]].map(([a, c]) => [a, c, tw, th]);
+      const [lx, ly] = spots.find(free) ?? [Math.max(0, Math.min(x, W - tw)), y - th >= 0 ? y - th : Math.max(0, y)];
+      placed.push([lx, ly, tw, th]);
       g.fillStyle = "#d6125a";
       g.fillRect(lx, ly, tw, th);
       g.fillStyle = "#fff";

@@ -14,11 +14,13 @@ pub struct Config {
     pub upload_dirs: Vec<String>,
     /// Seconds without page work before the debugger is detached.
     pub idle_detach: u32,
+    /// Let MCP agents click and drop at page coordinates (for canvases and the like). Off: refs only.
+    pub mcp_coordinates: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { allow: vec![], block: vec![], upload_dirs: vec![], idle_detach: 30 }
+        Config { allow: vec![], block: vec![], upload_dirs: vec![], idle_detach: 30, mcp_coordinates: false }
     }
 }
 

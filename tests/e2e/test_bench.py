@@ -1,0 +1,165 @@
+"""Findings of the ABU vs OBU bench (browser-use-bench REPORT.md), each checked against what the page received."""
+
+import json
+import queue
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from harness import ABU, FIXTURES, Browser, abu_client
+from test_page import ref
+
+
+class Bench(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.b = Browser().__enter__()
+        cls.c = cls.b.c
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.__exit__(None, None, None)
+
+    def open(self, page: str, **snap) -> tuple[int, dict]:
+        tab = self.c.call("tabs.open", url=self.b.url(page))["tab"]
+        self.addCleanup(lambda: self.c.call("tabs.close", tab=tab))
+        return tab, self.c.call("page.snapshot", tab=tab, **snap)
+
+    def log(self, tab: int) -> list:
+        return self.c.call("page.eval", tab=tab, expression="log")["value"]
+
+    def test_snapshot_waits_for_a_loading_page(self):
+        tab, s = self.open("slow")                       # the server answers after 2 s
+        self.assertIn('button "Slow button"', s["snapshot"])
+        self.assertNotIn("loading", s)
+
+    def test_closed_shadow_root_and_native_fields(self):
+        tab, s = self.open("widgets.html", interactive=True)
+        text = s["snapshot"]
+        self.c.call("input.click", tab=tab, ref=ref(text, "button", "closed shadow button"))
+        self.assertIn("closed:true", self.log(tab))
+        # the guard still sees inside the closed root: a press that lands on something else there is stopped
+        e = self.fails("not_hit", "input.click", tab=tab, ref=ref(text, "button", "swap button"))
+        self.assertEqual(e.applied, "unknown")
+        self.assertFalse([x for x in self.log(tab) if x.startswith("swap")])
+
+        # one line per date, time or colour field, no doubled names from Chrome's own parts inside
+        self.assertNotRegex(text, r'"(\w+) \1"')
+        for role, name, value in (("Date", "Birthday", "2024-12-25"), ("InputTime", "Alarm", "13:45"),
+                                  ("ColorWell", "Accent", "#12ab34"), ("slider", "Volume", "40")):
+            r = self.c.call("input.type", tab=tab, ref=ref(text, role, name), text=value)
+            self.assertEqual(r["check"], "ok")
+        self.assertEqual(self.log(tab)[-4:], ["date=2024-12-25", "time=13:45", "color=#12ab34", "range=40"])
+        e = self.fails("bad_request", "input.type", tab=tab, ref=ref(text, "Date", "Birthday"), text="tomorrow")
+        self.assertEqual(e.applied, "no")
+        self.assertEqual(self.c.call("page.eval", tab=tab, expression="date.value")["value"], "2024-12-25")
+
+        scoped = self.c.call("page.snapshot", tab=tab, ref=ref(text, "listbox", "Toppings"))
+        self.assertEqual([x.split(" [ref")[0].strip() for x in scoped["snapshot"].splitlines()],
+                         ['- listbox "Toppings"', '- option "Cheese"', '- option "Olives"'])
+        self.assertIsNone(scoped["revision"])            # not the baseline
+
+    def test_big_page_is_reachable(self):
+        tab, s = self.open("table.html", interactive=False, max_chars=2_000_000)
+        self.assertIn('"INV-1500"', s["snapshot"])
+        self.assertFalse(s["truncated"])
+        found = self.c.call("page.snapshot", tab=tab, find="inv-1400")
+        self.assertEqual(found["found"], 1)
+        lines = found["snapshot"].splitlines()
+        self.assertTrue(any('"INV-1400"' in x for x in lines) and any('"$1400.00"' in x for x in lines), lines)
+        self.c.call("input.click", tab=tab, ref=ref(found["snapshot"], "button", "Pay"))
+        self.assertEqual(self.log(tab), ["INV-1400"])
+
+    def test_action_on_an_animated_page_settles_quickly(self):
+        tab, s = self.open("animated.html")
+        t = time.monotonic()
+        r = self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "button", "Save"))
+        self.assertLess(time.monotonic() - t, 1.2)
+        self.assertTrue(r["observation"]["settled"])
+        self.assertIn('"Saved"', r["observation"]["text"])
+
+    def test_wait(self):
+        tab, s = self.open("late.html")
+        r = self.c.call("page.wait", tab=tab, text="results found")
+        self.assertTrue(r["met"])
+        self.assertIn('"3 results found"', r["observation"]["text"])
+        self.assertTrue(self.c.call("page.wait", tab=tab, text="Loading results", gone=True)["met"])
+        t = time.monotonic()
+        self.assertFalse(self.c.call("page.wait", tab=tab, text="never there", seconds=0.6)["met"])
+        self.assertLess(time.monotonic() - t, 3)
+
+    def test_drag_and_coordinates(self):
+        tab, s = self.open("drag.html", interactive=False)
+        text = s["snapshot"]
+        r = self.c.call("input.drag", tab=tab, ref=ref(text, "button", "Card"), to=ref(text, "region", "Bin"))
+        self.assertTrue(r["delivered"] and r["html_drag"])
+        r = self.c.call("input.drag", tab=tab, ref=ref(text, "slider", "Knob"), to=ref(text, "region", "Goal"))
+        self.assertFalse(r["html_drag"])
+        log = self.log(tab)
+        self.assertEqual(log[0], "dropped:card")
+        self.assertGreater(int(log[1].split(":")[1]), 200)          # the knob followed the pointer to the goal
+        rect = self.c.call("page.eval", tab=tab, expression="(r => [r.left, r.top])(cv.getBoundingClientRect())")["value"]
+        self.c.call("input.click", tab=tab, x=rect[0] + 170, y=rect[1] + 50)
+        self.assertEqual(self.log(tab)[-1], "canvas:true")
+
+    def test_closed_tab_sends_no_detached_event(self):
+        tab = self.c.call("tabs.open", url=self.b.url("blank.html"))["tab"]
+        self.c.call("page.snapshot", tab=tab)
+        self.c.call("tabs.close", tab=tab)
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            try:
+                e = self.c.next_event(timeout=max(0.01, end - time.monotonic()))
+            except queue.Empty:
+                break
+            self.assertNotEqual((e or {}).get("event"), "debugger.detached", e)
+
+    def fails(self, code: str, method: str, **params) -> abu_client.AbuError:
+        with self.assertRaises(abu_client.AbuError) as cm:
+            self.c.call(method, **params)
+        self.assertEqual(cm.exception.code, code, cm.exception)
+        return cm.exception
+
+
+class ExtensionFrames(unittest.TestCase):
+    """Another extension's frame loading in the page makes Chrome drop abu's debugger (QuillBot and the like)."""
+
+    def test_frames_that_come_and_go_and_one_that_stays(self):
+        with Browser(extensions=(FIXTURES / "frame-ext",)) as b:
+            c = b.c
+            tab = c.call("tabs.open", url=b.url("click.html"))["tab"]
+            c.call("page.snapshot", tab=tab)
+            for i in range(6):
+                page = ("blank.html", "click.html")[i % 2]
+                r = c.call("page.navigate", tab=tab, url=b.url(page))
+                self.assertTrue(r["url"].endswith(page))
+                self.assertIn("Add item" if page == "click.html" else "Nothing here", r["observation"]["text"])
+                s = c.call("page.snapshot", tab=tab)["snapshot"]
+                self.assertIn("Add item" if page == "click.html" else "Nothing here", s)
+            with self.assertRaises(abu_client.AbuError) as cm:
+                c.call("page.navigate", tab=tab, url=b.url("click.html?keep"))
+                c.call("page.snapshot", tab=tab)
+            self.assertEqual(cm.exception.code, "extension_frame")
+            self.assertIn("chrome-extension://", cm.exception.data["detail"])
+            c.call("tabs.close", tab=tab)
+
+
+class McpCoordinates(unittest.TestCase):
+    def test_tools(self):
+        for opted in (False, True):
+            with tempfile.TemporaryDirectory(prefix="abu-mcp-") as d:
+                Path(d, "abu").mkdir()
+                Path(d, "abu", "config.toml").write_text("mcp_coordinates = true\n" if opted else "")
+                env = {"PATH": "/usr/bin:/bin", "HOME": d, "XDG_CONFIG_HOME": d, "XDG_RUNTIME_DIR": d}
+                out = subprocess.run([str(ABU), "mcp"], env=env, input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
+                                     capture_output=True, text=True, timeout=30).stdout
+                tools = {t["name"]: t for t in json.loads(out.splitlines()[0])["result"]["tools"]}
+                self.assertTrue({"activate", "wait", "drag"} <= tools.keys())
+                self.assertEqual("x" in tools["click"]["inputSchema"]["properties"], opted)
+                self.assertEqual("to_x" in tools["drag"]["inputSchema"]["properties"], opted)
+
+
+if __name__ == "__main__":
+    unittest.main()

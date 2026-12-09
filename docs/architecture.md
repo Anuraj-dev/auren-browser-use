@@ -219,7 +219,12 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
 - **Uploads** only from folders in `config.toml` `upload_dirs` (default: none, so uploads are off until the
   user names a folder), after resolving symlinks.
 - **Narrow agent surface.** `page.eval`, coordinate clicks and `strategy: "script"` exist for trusted code
-  (Auren's own checks). `abu mcp` doesn't offer them.
+  (Auren's own checks). `abu mcp` doesn't offer them; coordinate clicks and drops only when config.toml
+  says `mcp_coordinates = true` (for canvases), and still only in frames the site lists allow.
+- **Other extensions' frames.** Chrome drops an extension's debugger from a page while a frame of another
+  extension loads in it, and refuses to attach while one is there. abu re-attaches (for about 3 s) and
+  sends again only commands that can't have reached the page; a frame that stays is `extension_frame`.
+  abu never removes another extension's frame.
 - **User wins.** If the user cancels the debugger (the bar's Cancel), the tab refuses page work with
   `user_cancelled` until the session's next `turn.end`. If DevTools or another extension holds the tab, it's
   `debugger_busy`; abu never fights for it.
@@ -229,7 +234,7 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
 
 Per host: 16 client connections, 32 requests in flight per connection, requests whose envelope to the extension (after the host adds `session` and its own
 id) fits Chrome's 1 MiB limit, else `too_large`, responses up to 64 MiB. A client whose event queue passes 256
-events is disconnected. Snapshot extraction stops at 5,000 AX nodes per frame and says `truncated: true`.
+events is disconnected. Snapshot extraction stops at 100,000 AX nodes per frame and says `truncated: true`.
 Screenshots are of the viewport, at most 4,096 px on the long side.
 
 ## File uploads

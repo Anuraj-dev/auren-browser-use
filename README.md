@@ -66,9 +66,10 @@ closes a user's tab.
 
 In Claude Code: `claude mcp add abu -s user -- abu mcp`.
 
-The MCP server offers tabs, navigation, snapshots, clicks, typing, keys, scrolling, selects, dialogs, uploads
-and screenshots, and wraps everything that comes from a page as untrusted data. It doesn't offer running page
-scripts, coordinate clicks or raw protocol calls.
+The MCP server offers tabs, navigation, snapshots (whole, scoped to one element, or just the lines with some
+text), waiting for text, clicks, typing, keys, scrolling, selects, hover, drag and drop, dialogs, uploads and
+screenshots, and wraps everything that comes from a page as untrusted data. It doesn't offer running page
+scripts, coordinate clicks (unless `mcp_coordinates = true` in config.toml) or raw protocol calls.
 
 ### From Python
 

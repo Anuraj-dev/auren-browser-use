@@ -4,7 +4,7 @@
  * the tab's queue (page.ts) and returns an observation.
  */
 import { AbuError, acting, fail } from "./errors";
-import { cdp, chooser, dropChooser } from "./debugger";
+import { cdp, chooser, dropChooser, onCdpEvent } from "./debugger";
 import * as el from "./element";
 import { observe, settle, watch, type Watch } from "./observe";
 
@@ -258,7 +258,9 @@ export function press(tab: number, session: string, p: P) {
 
 // --- type ----------------------------------------------------------------------------------------------
 
+// Date, time, colour and range inputs don't take typed text the same way everywhere: their value is set.
 const PREP = `function() {
+  if (this.tagName === 'INPUT' && ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'].includes(this.type)) return {kind: 'value'};
   const b = box(this);
   if (!b || !(plain(b) || b.isContentEditable)) return {kind: null};
   return {kind: plain(b) ? 'plain' : 'rich', password: b.tagName === 'INPUT' && b.type === 'password', before: read(b)};
@@ -290,6 +292,36 @@ const CARET = `function(replace) {
   const s = getSelection(); s.removeAllRanges(); s.addRange(r);
 }`;
 
+// The native setter (the page can't have changed it in this world), then the events a person's edit fires.
+// A value the field doesn't take (it would clean it up into something else) is put back and refused.
+const SET_VALUE = (holds: string) => `function(text) {
+  if (!${holds}) return {changed: true};
+  const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'), before = this.value;
+  d.set.call(this, text);
+  if (this.value !== text) { d.set.call(this, before); return {refused: true}; }
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return {};
+}`;
+
+/** input.type on a date, time, colour or range input: the value is set, in the field's own format. */
+async function setValue(tab: number, session: string, t: el.Target, p: P, sent: () => void) {
+  if (p.replace === false || p.submit === true) fail("bad_request", "that field takes a whole value: replace and submit don't apply");
+  const w = await watch(tab);
+  let armed: el.Armed | null = null;
+  try {
+    armed = await el.arm(tab, session, t, p.expect, { types: [] });
+    sent();
+    const r = await el.callOn(tab, t, SET_VALUE(armed.holds), [p.text]);
+    if (r.changed) changedBefore(p.expect !== undefined);
+    if (r.refused) fail("bad_request", "the field doesn't take that value: dates go as 2024-12-31, times as 13:45, months as 2024-12, weeks as 2024-W52, colours as #12ab34, ranges as a number in range", "no");
+    return await finish(tab, session, w, { check: "ok" });
+  } finally {
+    w.stop();
+    void armed?.off();
+  }
+}
+
 // ok: holds the text. lines: holds it with its line breaks joined. differs: holds something else.
 const CHECK = `function(text, replace, before) {
   const b = box(this);
@@ -314,7 +346,8 @@ export function type(tab: number, session: string, p: P) {
     const fs = await el.frames(tab);
     const t = await el.resolve(tab, p.ref, fs);
     await el.checkExpect(tab, p.expect, t, fs);
-    const prep = await el.callOn<{ kind: "plain" | "rich" | null; password: boolean; before: string }>(tab, t, PREP);
+    const prep = await el.callOn<{ kind: "plain" | "rich" | "value" | null; password: boolean; before: string }>(tab, t, PREP);
+    if (prep.kind === "value") return setValue(tab, session, t, p, sent);
     if (!prep.kind) fail("bad_request", "that element isn't a text field");
     let secret = prep.password; // a password at any point: its value never leaves
     const pt = await el.aim(tab, t).catch((e) => (e instanceof AbuError && e.code === "not_hit" ? null : Promise.reject(e)));
@@ -381,6 +414,67 @@ export function type(tab: number, session: string, p: P) {
       }
       return await finish(tab, session, w, result);
     } finally {
+      w.stop();
+      void armed?.off();
+    }
+  });
+}
+
+// --- drag ----------------------------------------------------------------------------------------------
+
+/**
+ * Presses on `ref`, moves to the drop target (`to`, a ref, or the point `to_x`, `to_y`) and lets go. An HTML
+ * drag the page starts is caught (Input.setInterceptDrags) and dropped with its data; a drag the page runs on
+ * pointer events gets the moves themselves. Both points must be on screen at once.
+ */
+export function drag(tab: number, session: string, p: P) {
+  const byPoint = p.to === undefined && typeof p.to_x === "number" && typeof p.to_y === "number";
+  if (!byPoint && p.to === undefined) fail("bad_request", "input.drag needs to (a ref) or to_x and to_y");
+  return acting(async (sent) => {
+    const fs = await el.frames(tab);
+    const src = await el.resolve(tab, p.ref, fs);
+    const dst = byPoint ? null : await el.resolve(tab, p.to, fs);
+    await el.checkExpect(tab, p.expect, src, fs);
+    let to = dst ? await el.aim(tab, dst) : { x: p.to_x, y: p.to_y };
+    if (!dst) await el.frameAt(tab, fs, to.x, to.y);
+    const from = await el.aim(tab, src);
+    if (dst) {
+      const v = await el.visiblePoint(tab, dst);
+      to = v;
+      if (!(await el.hits(tab, dst, v.x + v.sx, v.y + v.sy))) fail("not_hit", "the element and the drop target aren't both on screen, or the target is covered", "no");
+    }
+    const w = await watch(tab);
+    let armed: el.Armed | null = null;
+    let data: unknown = null;
+    const unlisten = onCdpEvent((t, method, params) => {
+      if (t === tab && method === "Input.dragIntercepted") data = params.data;
+    });
+    let down = false;
+    const mouse = (type: string, x: number, y: number, extra: object = {}) =>
+      dispatch(tab, "Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: down ? 1 : 0, ...extra });
+    try {
+      armed = await el.arm(tab, session, src, p.expect, { types: ["pointerdown", "mousedown"] });
+      await el.send(tab, "Input.setInterceptDrags", { enabled: true });
+      sent();
+      if (!(await mouse("mouseMoved", from.x, from.y))) return await finish(tab, session, w, { delivered: false });
+      down = true;
+      if (!(await mouse("mousePressed", from.x, from.y, { clickCount: 1 }))) return await finish(tab, session, w, { delivered: false });
+      const delivered = await pressed(armed, p.expect !== undefined);
+      for (let i = 1; i <= 8 && delivered; i++) {
+        if (!(await mouse("mouseMoved", from.x + ((to.x - from.x) * i) / 8, from.y + ((to.y - from.y) * i) / 8))) break;
+        await el.sleep(16);
+      }
+      for (let i = 0; i < 5 && !data && delivered; i++) await el.sleep(20);
+      if (data) {
+        for (const type of ["dragEnter", "dragOver", "drop"]) await el.send(tab, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data });
+      }
+      down = false;
+      await mouse("mouseReleased", to.x, to.y, { clickCount: 1 });
+      return await finish(tab, session, w, { delivered, html_drag: Boolean(data) });
+    } finally {
+      unlisten();
+      if (down) void cdp(tab, "Input.dispatchMouseEvent", { type: "mouseReleased", x: to.x, y: to.y, button: "left", buttons: 0, clickCount: 1 }).catch(() => {});
+      void cdp(tab, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
       w.stop();
       void armed?.off();
     }

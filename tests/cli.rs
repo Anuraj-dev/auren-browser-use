@@ -174,7 +174,7 @@ fn tabs_prints_lines() {
     let fx = Fixture::new(handler);
     let (out, err, code) = text(&fx.abu(&["tabs"]));
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(out.trim_end(), "7  normal  -  Example — https://example.com/");
+    assert_eq!(out.trim_end(), "7  normal  active  -  Example — https://example.com/");
 }
 
 #[test]

@@ -74,6 +74,23 @@ pub enum Cmd {
         interactive: bool,
         #[arg(long)]
         max_chars: Option<u64>,
+        /// Only lines holding this text, with the row or list item around each
+        #[arg(long)]
+        find: Option<String>,
+        /// Only this element and what's inside it
+        #[arg(long)]
+        r#ref: Option<String>,
+    },
+    /// Wait until some text shows on the page.
+    Wait {
+        tab: u64,
+        text: String,
+        /// Wait for the text to go away instead
+        #[arg(long)]
+        gone: bool,
+        /// How long to wait, at most 60 seconds
+        #[arg(long, default_value_t = 10.0)]
+        seconds: f64,
     },
     /// Describe one element.
     Inspect { tab: u64, r#ref: String },
@@ -100,6 +117,8 @@ pub enum Cmd {
     Select { tab: u64, r#ref: String, #[arg(required = true)] values: Vec<String> },
     /// Hover over an element.
     Hover { tab: u64, r#ref: String },
+    /// Drag an element onto another.
+    Drag { tab: u64, r#ref: String, to: String },
     /// Set files on a file input.
     Upload { tab: u64, r#ref: String, #[arg(required = true)] paths: Vec<PathBuf> },
     /// Answer a JavaScript dialog.
@@ -170,13 +189,20 @@ fn request(cmd: &Cmd) -> Result<(&'static str, Value), CallError> {
             ("page.navigate", json!({"tab": tab, "action": target}))
         }
         Cmd::Nav { tab, target } => ("page.navigate", json!({"tab": tab, "url": target})),
-        Cmd::Snapshot { tab, interactive, max_chars } => {
+        Cmd::Snapshot { tab, interactive, max_chars, find, r#ref } => {
             let mut p = json!({"tab": tab, "interactive": interactive});
             if let Some(n) = max_chars {
                 p["max_chars"] = json!(n);
             }
+            if let Some(f) = find {
+                p["find"] = json!(f);
+            }
+            if let Some(r) = r#ref {
+                p["ref"] = json!(r);
+            }
             ("page.snapshot", p)
         }
+        Cmd::Wait { tab, text, gone, seconds } => ("page.wait", json!({"tab": tab, "text": text, "gone": gone, "seconds": seconds})),
         Cmd::Inspect { tab, r#ref } => ("page.inspect", json!({"tab": tab, "ref": r#ref})),
         Cmd::Click { tab, r#ref, download } => {
             let mut p = json!({"tab": tab, "ref": r#ref});
@@ -205,6 +231,7 @@ fn request(cmd: &Cmd) -> Result<(&'static str, Value), CallError> {
         }
         Cmd::Select { tab, r#ref, values } => ("input.select", json!({"tab": tab, "ref": r#ref, "values": values})),
         Cmd::Hover { tab, r#ref } => ("input.hover", json!({"tab": tab, "ref": r#ref})),
+        Cmd::Drag { tab, r#ref, to } => ("input.drag", json!({"tab": tab, "ref": r#ref, "to": to})),
         Cmd::Upload { tab, r#ref, paths } => {
             let abs = paths
                 .iter()
@@ -289,20 +316,32 @@ pub fn render(method: &str, result: &Value) -> String {
                 None => "-".into(),
             })
             .collect();
-        let rows: Vec<[String; 4]> = tabs
+        let rows: Vec<[String; 5]> = tabs
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 let s = |k: &str| t[k].as_str().unwrap_or("").to_owned();
-                [ids[i].clone(), s("window_type"), held[i].clone(), format!("{} — {}", s("title"), s("url"))]
+                let active = if t["active"] == true { "active" } else { "" };
+                [ids[i].clone(), s("window_type"), active.into(), held[i].clone(), format!("{} — {}", s("title"), s("url"))]
             })
             .collect();
-        let rows: Vec<[&str; 4]> = rows.iter().map(|r| [&*r[0], &*r[1], &*r[2], &*r[3]]).collect();
+        let rows: Vec<[&str; 5]> = rows.iter().map(|r| [&*r[0], &*r[1], &*r[2], &*r[3], &*r[4]]).collect();
         return if rows.is_empty() { "no tabs".into() } else { table(&rows) };
     }
     if method == "page.snapshot" {
         if let Some(s) = result["snapshot"].as_str() {
-            return if result["truncated"] == true { format!("{s}\n[truncated]") } else { s.to_owned() };
+            let mut out = Vec::new();
+            if result["loading"] == true {
+                out.push("[the page is still loading: this may be part of it]".to_owned());
+            }
+            if let Some(n) = result["found"].as_u64() {
+                out.push(format!("[found {n}]"));
+            }
+            out.push(s.to_owned());
+            if result["truncated"] == true {
+                out.push("[truncated]".into());
+            }
+            return out.join("\n");
         }
     }
     let Some(obs) = result.get("observation").filter(|o| o.is_object()) else {
@@ -332,9 +371,9 @@ mod tests {
     #[test]
     fn tabs_are_aligned() {
         let r = json!({"tabs": [
-            {"tab": 5, "window_type": "normal", "held": null, "title": "A", "url": "https://a"},
-            {"tab": 412, "window_type": "app", "held": {"session": "cli", "how": "opened"}, "title": "B", "url": "https://b"}]});
-        assert_eq!(render("tabs.list", &r), "5    normal  -           A — https://a\n412  app     cli:opened  B — https://b");
+            {"tab": 5, "window_type": "normal", "active": true, "held": null, "title": "A", "url": "https://a"},
+            {"tab": 412, "window_type": "app", "active": false, "held": {"session": "cli", "how": "opened"}, "title": "B", "url": "https://b"}]});
+        assert_eq!(render("tabs.list", &r), "5    normal  active  -           A — https://a\n412  app             cli:opened  B — https://b");
     }
 
     #[test]

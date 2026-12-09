@@ -8,18 +8,33 @@ import { frameAllowed, frames, mainFrame, send, unchanged, type Frame } from "./
 import { allows } from "./policy";
 import * as refs from "./refs";
 
-export interface Options { interactive: boolean; max_chars: number }
-export interface Snapshot { text: string; refs: Record<string, { role: string; name: string }>; truncated: boolean; doc: string }
+export interface Options {
+  interactive: boolean;
+  max_chars: number;
+  /** Only this element and what's inside it. */
+  scope?: { frameId: string; backendNodeId: number };
+  /** Only lines holding this text (any case), with the row or list item around each, and the lines above them. */
+  find?: string;
+}
+export interface Snapshot { text: string; refs: Record<string, { role: string; name: string }>; truncated: boolean; doc: string; found?: number }
 
-const MAX_NODES = 5000;
+const MAX_NODES = 100_000;
+const FIND_CHARS = 5_000_000; // how much of the page `find` looks through
+// Date, time and colour inputs are one field each (their parts inside are Chrome's own).
 const INTERACTIVE = new Set(["button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option",
-  "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem", "DisclosureTriangle"]);
+  "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem", "DisclosureTriangle",
+  "Date", "DateTime", "InputTime", "ColorWell"]);
+// Named containers get a ref too, where shown (full snapshots): to drop things on, or to read just one part.
+const CONTAINER = new Set(["region", "group", "dialog", "alertdialog", "table", "grid", "treegrid", "list", "tree", "form",
+  "article", "tabpanel", "navigation", "main", "complementary", "search", "figure"]);
+// What a found line shows around it: the record it is part of.
+const RECORD = new Set(["row", "listitem", "article", "treeitem", "option"]);
 // Structure without meaning of its own: its children are shown in its place.
 const FLAT = new Set(["generic", "none", "presentation", "paragraph", "RootWebArea", "LayoutTable", "LayoutTableRow",
   "LayoutTableCell", "LabelText", "strong", "emphasis", "code", "time", "mark", "subscript", "superscript", "Abbr", "Ruby"]);
 const SKIP = new Set(["InlineTextBox", "ListMarker", "LineBreak"]);
 // Controls whose children are their own insides (the editor, a select's options): shown by value instead.
-const LEAF = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"]);
+const LEAF = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider", "Date", "DateTime", "InputTime", "ColorWell"]);
 
 /** JSON-quoted, with the line separators some readers split on escaped too. */
 const q = (s: string) => JSON.stringify(s).replace(/[\u0085\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
@@ -129,7 +144,7 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
     };
 
     const visit = (id: string, depth: number, ctx: string, inside: boolean, parentKey: string) => {
-      if (size > opts.max_chars) return void (truncated = true);
+      if (size > (opts.find ? FIND_CHARS : opts.max_chars)) return void (truncated = true);
       if (++count > MAX_NODES) return void (truncated = true);
       const n = byId.get(id);
       if (!n) return;
@@ -177,11 +192,14 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
           if (v) s += ": [password]";
         } else if (v !== undefined && v !== "") s += ": " + q(cut(String(v), 300));
       }
-      push({ depth, s, shown, label, mint: interactive && back ? { frame: f, back, role } : undefined });
+      const named = CONTAINER.has(role) && name !== "";
+      push({ depth, s, shown, label, mint: (interactive || named) && back ? { frame: f, back, role } : undefined });
       if (!leaf) kids(depth + 1, label, inside || interactive);
     };
 
-    const root = nodes.find((n) => !n.parentId) ?? nodes[0];
+    const start = opts.scope && f.id === opts.scope.frameId ? opts.scope.backendNodeId : undefined;
+    const root = start !== undefined ? nodes.find((n) => n.backendDOMNodeId === start) : (nodes.find((n) => !n.parentId) ?? nodes[0]);
+    if (start !== undefined && !root) fail("stale_ref", "the element is no longer on the page: take a new snapshot");
     if (root) visit(root.nodeId, depth, "", false, "");
   };
 
@@ -201,7 +219,8 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
     push({ depth, s: `- iframe ${q(origin)} ${url.startsWith("http") && !allows(url) ? "[blocked]" : "[cross-site, not read]"}` });
   };
 
-  if (trees.has(main.id)) walkFrame(main, 0);
+  const top = opts.scope ? fs.get(opts.scope.frameId) : main;
+  if (top && trees.has(top.id)) walkFrame(top, 0);
 
   // A nameless clickable is named by its text, read the way an action re-reads it (element.shownName).
   for (const l of lines.filter((x) => x.shown === "clickable" && x.mint).slice(0, 300)) {
@@ -216,7 +235,10 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
   // Refs are minted only for what is shown.
   let text = "";
   const shownRefs: Snapshot["refs"] = {};
-  for (const l of lines) {
+  const keep = opts.find ? found(lines, opts.find) : null;
+  for (let i = 0; i < lines.length; i++) {
+    if (keep && !keep.lines[i]) continue;
+    const l = lines[i];
     let s = l.s;
     let ref: string | undefined;
     if (l.shown !== undefined) {
@@ -233,5 +255,29 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
     if (ref) shownRefs[ref] = { role: l.shown!, name: l.label ?? "" };
   }
   await m.save();
-  return { text, refs: shownRefs, truncated, doc: main.loaderId };
+  const out: Snapshot = { text, refs: shownRefs, truncated, doc: main.loaderId };
+  if (keep) out.found = keep.count;
+  return out;
+}
+
+/** Which lines `find` shows: each match (at most 200), the row or list item around it, and the lines above. */
+function found(lines: Line[], find: string) {
+  const f = find.toLowerCase();
+  const keep = new Array<boolean>(lines.length).fill(false);
+  let count = 0;
+  for (let i = 0; i < lines.length && count < 200; i++) {
+    const l = lines[i];
+    if (!(l.textKey !== undefined ? flat(l.raw!) : `${l.label ?? ""} ${l.s}`).toLowerCase().includes(f)) continue;
+    count++;
+    let record = i;
+    for (let j = i - 1, d = l.depth; j >= 0 && d > 0; j--) {
+      if (lines[j].depth >= d) continue;
+      d = lines[j].depth;
+      keep[j] = true;
+      if (record === i && RECORD.has(lines[j].shown ?? "")) record = j;
+    }
+    keep[record] = true;
+    for (let j = record + 1; j < lines.length && lines[j].depth > lines[record].depth; j++) keep[j] = true;
+  }
+  return { lines: keep, count };
 }

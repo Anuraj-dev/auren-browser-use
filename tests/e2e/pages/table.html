@@ -1,0 +1,13 @@
+<!doctype html>
+<title>Invoices</title>
+<h1>Invoices</h1>
+<table aria-label="Invoices"><thead><tr><th>Invoice</th><th>Amount</th><th>Action</th></tr></thead><tbody id=rows></tbody></table>
+<script>
+  const log = [];
+  let html = "";
+  for (let i = 1; i <= 1500; i++) {
+    const id = "INV-" + String(i).padStart(4, "0");
+    html += `<tr><td>${id}</td><td>$${i}.00</td><td><button onclick="log.push('${id}')">Pay</button></td></tr>`;
+  }
+  rows.innerHTML = html;
+</script>

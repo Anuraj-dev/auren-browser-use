@@ -61,12 +61,14 @@ const handlers: Record<string, Handler> = {
   "page.inspect": onPage(page.inspect),
   "page.screenshot": onPage(page.screenshot),
   "page.eval": onPage(page.evaluate),
+  "page.wait": onPage(page.wait),
   "input.click": onPage(input.click, true),
   "input.type": onPage(input.type, true),
   "input.press": onPage(input.press, true),
   "input.scroll": onPage(input.scroll, true),
   "input.select": onPage(input.select, true),
   "input.hover": onPage(input.hover, true),
+  "input.drag": onPage(input.drag, true),
   "files.set": onPage(input.setFiles, true),
 };
 

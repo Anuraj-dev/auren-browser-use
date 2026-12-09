@@ -64,6 +64,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
 | `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
+| `extension_frame` | another extension has a frame in the page, and Chrome doesn't let abu debug a page while it does (abu retries for ~3 s first; `error.data.detail` has Chrome's words) |
 | `timeout` | the action didn't finish in time |
 | `cdp_error` | Chrome refused a DevTools command |
 | `internal` | a bug |
@@ -108,16 +109,24 @@ session holds it; a no-op if this session already does.
 **`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`. Checks the tab is really gone; a page
 that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 
-**`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window.
+**`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
+over MCP as `activate`: a tab that doesn't draw (its window hidden) can be screenshotted then.
 
 ### Page
 
 **`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` →
 `{url, title, observation, untrusted: true}`.
 
-**`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000}` →
-`{url, title, snapshot, revision, refs, truncated, untrusted: true}`. `refs` maps each ref shown to
-`{role, name}`. Becomes the session's baseline for diffs.
+**`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000, find?, ref?}` →
+`{url, title, snapshot, revision, refs, truncated, loading?, found?, untrusted: true}`. `refs` maps each ref
+shown to `{role, name}`. Waits up to 10 s for a page that is still loading (its navigation not committed, or
+its document not parsed); `loading: true` if it still was. Becomes the session's baseline for diffs, except:
+- `find`: only the lines holding this text (any case), each with the row, list item, article, tree item or
+  option around it and the lines above it; `found` counts the matches (at most 200). Looks through the
+  whole page, whatever `max_chars` says (that cuts what's returned).
+- `ref`: only that element and what's inside it.
+
+Both give `revision: null` and leave the baseline as it was; their refs work like any other.
 
 Snapshot text, one node per line, indented by depth; names and values are JSON strings:
 
@@ -134,7 +143,10 @@ Snapshot text, one node per line, indented by depth; names and values are JSON s
 ```
 
 `clickable` is an element with no role that handles clicks (`cursor: pointer`, `onclick`); a contenteditable
-with no role shows as `textbox`. Same-origin links show their path, others the full URL.
+with no role shows as `textbox`. Same-origin links show their path, others the full URL. Named containers
+(region, group, dialog, table, grid, list, tree, form, article, tabpanel, landmarks, figure) get a ref too
+where they are shown (not in `interactive` snapshots): to drop on, or to scope a snapshot to. Date, time and
+colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) with their value.
 
 **`page.inspect`** `{tab, ref}` → `{role, name, editable, search, value?, form?, untrusted: true}`.
 `search`: a search box (Enter only searches). `value` is absent for password fields. `form`: an opaque id of the
@@ -142,7 +154,12 @@ element's form or composer box, equal for elements that belong together (the `sa
 
 **`page.screenshot`** `{tab, labels?: false, format?: "png" | "jpeg", quality?}` →
 `{data (base64), mime, width, height, revision?}`. `labels` draws each ref of the session's last snapshot on
-the image (in the extension, never in the page).
+the image (in the extension, never in the page), beside its box where there's room. The tab is kept drawing
+while it's captured; one that doesn't draw within 10 s (a hidden or minimized window) is `timeout`.
+
+**`page.wait`** `{tab, text, gone?: false, seconds?: 10}` → `{met, observation, untrusted: true}`. Waits
+until `text` shows in the page as a snapshot would show it (`gone`: until it doesn't), checking every
+250 ms, for at most `seconds` (60 at most). `met` says whether it happened; the observation is what changed.
 
 **`page.eval`** `{tab, expression}` → `{value, untrusted: true}`. Main world, `returnByValue`,
 `awaitPromise`; an exception is `cdp_error` with details in `error.data`. For trusted code only; not offered
@@ -169,7 +186,8 @@ couldn't be observed (a dialog is open, or the page may not be read); `text` is 
 `attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
 page, else `"unknown"` (with every candidate in `candidates`). `download` is `null` if none started within
 60 s, so such a click can take ~75 s: clients' timeouts must allow for it.
-Trusted callers may also pass `{tab, x, y}` or `strategy: "script"` (not over MCP).
+Trusted callers may also pass `{tab, x, y}` (viewport CSS px; offered over MCP only with config.toml
+`mcp_coordinates = true`) or `strategy: "script"` (not over MCP).
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
 `{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
@@ -177,7 +195,10 @@ selects what it holds when `replace`, types with `Input.insertText`, then reads 
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it
 holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
-presses Enter once in that field, only if `check` is `ok`.
+presses Enter once in that field, only if `check` is `ok`. Date, time, month, week, colour and range inputs
+take their value instead, in the field's own format (`2024-12-31`, `13:45`, `2024-12-31T13:45`, `2024-12`,
+`2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`;
+a value the field doesn't take is `bad_request` (`applied: "no"`); `replace` and `submit` don't apply.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
 `"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
@@ -189,6 +210,11 @@ events over the page (or over `ref`'s scrollable box), `amount` viewports.
 option's value or its label; `selected` lists labels; no match is `bad_request` (`applied: "no"`).
 
 **`input.hover`** `{tab, ref}` → `{observation}`.
+
+**`input.drag`** `{tab, ref, to, expect?}` or `{tab, ref, to_x, to_y, expect?}` → `{delivered, html_drag,
+observation}`. Presses on `ref`, moves to the drop target in steps and lets go there. An HTML drag the page
+starts is caught (`Input.setInterceptDrags`) and dropped with its data (`html_drag: true`); a drag run on
+pointer events gets the moves. Both must be on screen together (`not_hit`). `to_x`, `to_y` as for clicks.
 
 ### Files, dialogs, downloads
 
@@ -212,7 +238,7 @@ untrusted: true}`.
 | `tab.closed` | `{tab}` |
 | `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
 | `filechooser.opened` | `{tab, chooser, multiple}`: answer with `files.set {chooser}` (only while attached) |
-| `debugger.detached` | `{tab, reason}`: e.g. the user cancelled, the tab closed |
+| `debugger.detached` | `{tab, reason: "canceled_by_user"}`: the user cancelled debugging (other detaches are re-made, or come with `tab.closed`) |
 | `download.finished` | `{id, url, path, bytes, mime}` |
 | `download.failed` | `{id, url, error}` |
 

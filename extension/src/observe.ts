@@ -2,7 +2,7 @@
  * What an action did, as text: settle the page, take a snapshot with the session's baseline options, and
  * return it as a line diff against that baseline (or in full). docs/architecture.md, Page model.
  */
-import { onCdpEvent, openDialog } from "./debugger";
+import { generation, onCdpEvent, openDialog } from "./debugger";
 import { frames, inFrame, mainFrame, navigated, sleep } from "./element";
 import { allows } from "./policy";
 import * as refs from "./refs";
@@ -30,12 +30,12 @@ export async function take(session: string, tab: number, opts: snapshot.Options)
   return { snap, revision: b.revision };
 }
 
-export interface Watch { nav: boolean; loaded: boolean; stop: () => void }
+export interface Watch { nav: boolean; loaded: boolean; gen: number; stop: () => void }
 
 /** Follows the tab's top frame from before an action: did a navigation start, did it finish loading. */
 export async function watch(tab: number): Promise<Watch> {
   const main = (await chrome.debugger.getTargets()).find((t) => t.tabId === tab && t.type === "page")?.id;
-  const w: Watch = { nav: false, loaded: false, stop: () => {} };
+  const w: Watch = { nav: false, loaded: false, gen: generation(tab), stop: () => {} };
   w.stop = onCdpEvent((t, method, p) => {
     if (t !== tab) return;
     if (method === "Page.frameStartedLoading" && p.frameId === main) [w.nav, w.loaded] = [true, false];
@@ -46,11 +46,23 @@ export async function watch(tab: number): Promise<Watch> {
   return w;
 }
 
+// An element whose attributes keep changing (a JavaScript animation moving it every frame) stops counting
+// after its second change, so a page with an endless animation still gets quiet.
 const QUIET = `function() {
   return new Promise(resolve => {
     let quiet, cap;
+    const seen = new WeakMap();
     const done = settled => { obs.disconnect(); clearTimeout(quiet); clearTimeout(cap); resolve(settled); };
-    const obs = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(() => done(true), 150); });
+    const obs = new MutationObserver(records => {
+      let news = false;
+      for (const r of records) {
+        if (r.type !== 'attributes') { news = true; continue; }
+        const n = (seen.get(r.target) || 0) + 1;
+        seen.set(r.target, n);
+        if (n <= 2) news = true;
+      }
+      if (news) { clearTimeout(quiet); quiet = setTimeout(() => done(true), 150); }
+    });
     obs.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
     quiet = setTimeout(() => done(true), 150);
     cap = setTimeout(() => done(false), 2000);
@@ -59,23 +71,30 @@ const QUIET = `function() {
 
 /**
  * Waits up to 150 ms for a navigation to start (or expects one), then for its load (10 s), then for 150 ms
- * without DOM changes (at most 2 s). A dialog ends the wait. True when the page got quiet.
+ * without DOM changes (at most 2 s). A dialog ends the wait. True when the page got quiet. If the debugger
+ * was re-attached meanwhile (its events were lost), the tab's own load state says when it's loaded.
  */
 export async function settle(tab: number, w: Watch, expectNav = false): Promise<boolean> {
   const dialog = () => Boolean(openDialog(tab));
-  const until = async (cond: () => boolean, ms: number) => {
+  const until = async (cond: () => boolean | Promise<boolean>, ms: number) => {
     const end = Date.now() + ms;
-    while (!cond() && !dialog() && Date.now() < end) await sleep(20);
-    return cond() && !dialog();
+    for (;;) {
+      if (dialog()) return false;
+      if (await cond()) return true;
+      if (Date.now() >= end) return false;
+      await sleep(20);
+    }
   };
+  const loaded = async () =>
+    w.loaded || (generation(tab) !== w.gen && (await chrome.tabs.get(tab).then((t) => t.status === "complete", () => true)));
   try {
     if (!expectNav) await until(() => w.nav, 150);
-    if ((w.nav || expectNav) && !(await until(() => w.loaded, 10_000))) return false;
+    if ((w.nav || expectNav) && !(await until(loaded, 10_000))) return false;
     for (let i = 0; i < 2 && !dialog(); i++) {
       // Capped here too: page timers can be throttled far past the page-side cap.
       const r = await Promise.race([inFrame(tab, mainFrame(await frames(tab)), QUIET).catch(() => null), sleep(2500).then(() => false)]);
       if (typeof r === "boolean") return r && !dialog();
-      if (w.nav && !(await until(() => w.loaded, 10_000))) return false; // the document went away under us
+      if (w.nav && !(await until(loaded, 10_000))) return false; // the document went away under us
     }
     return false;
   } catch {

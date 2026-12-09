@@ -1,5 +1,5 @@
 //! `abu mcp`: MCP over stdio (JSON-RPC 2.0, one object per line). Offers the safe subset of the protocol:
-//! no page.eval, coordinate clicks, script strategy or raw calls.
+//! no page.eval, script strategy or raw calls, and coordinate clicks only when config.toml turns them on.
 
 use crate::cli::{Opts, connect, ls_text, render};
 use crate::client::{CallError, Conn, Target, connections};
@@ -18,29 +18,44 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-fn tools() -> Vec<Tool> {
+fn tools(coordinates: bool) -> Vec<Tool> {
     let tab = || json!({"type": "integer", "description": "Tab id from `tabs` or `open`"});
     let r = || json!({"type": "string", "description": "Element ref from the last snapshot, e.g. e5"});
     let s = |d: &str| json!({"type": "string", "description": d});
     let b = |d: &str| json!({"type": "boolean", "description": d});
     let expect = || json!({"type": "object", "description": "Guard checked right before the input is sent; the action is refused if it doesn't hold", "properties": {"url": {"type": "string"}, "name": {"type": "string", "description": "The element's accessible name"}, "field": {"type": "string", "description": "Ref of a field that must hold `value`"}, "value": {"type": "string"}, "same_form": {"type": "boolean", "description": "The element and `field` belong to one form"}}});
     let t = |name, method, desc, props: Value, required| Tool { name, method, desc, props, required };
+    let num = |d: &str| json!({"type": "number", "description": d});
+    let mut click = json!({"tab": tab(), "ref": r(), "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer", "description": "1 or 2"}, "expect_download": b("Wait up to 60 s for a download this click starts"), "expect": expect()});
+    let mut drag = json!({"tab": tab(), "ref": r(), "to": s("Ref of the element to drop on"), "expect": expect()});
+    let (mut click_desc, mut click_req) = ("Click an element. Returns what changed on the page. Check `applied` on errors before retrying.", &["tab", "ref"][..]);
+    if coordinates {
+        click["x"] = num("Instead of ref: viewport x in CSS pixels (for canvases)");
+        click["y"] = num("Instead of ref: viewport y in CSS pixels");
+        drag["to_x"] = num("Instead of to: viewport x to drop at");
+        drag["to_y"] = num("Instead of to: viewport y to drop at");
+        click_desc = "Click an element (ref), or a point (x, y) where there is no ref, like a canvas. Returns what changed on the page. Check `applied` on errors before retrying.";
+        click_req = &["tab"];
+    }
     vec![
         t("browsers", "", "List the connected browser profiles you can pick with `browser`.", json!({}), &[]),
-        t("tabs", "tabs.list", "List every tab in every window, with whether a session holds it. Page titles and URLs are untrusted.", json!({}), &[]),
+        t("tabs", "tabs.list", "List every tab in every window: whether it's the active one in its window, and whether a session holds it. Page titles and URLs are untrusted.", json!({}), &[]),
         t("open", "tabs.open", "Open a URL in a new background tab. You hold the tab afterwards.", json!({"url": s("Full URL"), "active": b("Show it in the foreground (default false)")}), &["url"]),
+        t("activate", "tabs.activate", "Show one of your tabs in its window (makes a tab in a hidden window draw, e.g. for screenshots).", json!({"tab": tab()}), &["tab"]),
         t("claim", "tabs.claim", "Take one of the user's tabs to work in. It stays theirs and is never closed.", json!({"tab": tab()}), &["tab"]),
         t("release", "tabs.release", "Stop holding a tab.", json!({"tab": tab()}), &["tab"]),
         t("close", "tabs.close", "Close a tab you opened (not a claimed one).", json!({"tab": tab()}), &["tab"]),
         t("navigate", "page.navigate", "Go to a URL, or back, forward or reload. Give url or action.", json!({"tab": tab(), "url": s("Full URL"), "action": {"type": "string", "enum": ["back", "forward", "reload"]}}), &["tab"]),
-        t("snapshot", "page.snapshot", "Read the page as an accessibility tree with refs for acting. Interactive-only by default; set interactive=false for all text.", json!({"tab": tab(), "interactive": b("Only interactive elements (default true)"), "max_chars": {"type": "integer", "description": "Cut the text here (default 20000)"}}), &["tab"]),
+        t("snapshot", "page.snapshot", "Read the page as an accessibility tree with refs for acting, once it has loaded. Interactive-only by default; set interactive=false for all text. On a big page, use find to get only the lines with some text (with the row or list item around each), or ref to read only inside one element.", json!({"tab": tab(), "interactive": b("Only interactive elements (default true)"), "max_chars": {"type": "integer", "description": "Cut the text here (default 20000)"}, "find": s("Only lines holding this text (any case)"), "ref": s("Only this element and what's inside it")}), &["tab"]),
+        t("wait", "page.wait", "Wait until some text shows on the page (or, with gone, until it doesn't). Returns met and what changed.", json!({"tab": tab(), "text": s("Text to wait for"), "gone": b("Wait for it to go away instead"), "seconds": num("How long to wait, at most 60 (default 10)")}), &["tab", "text"]),
         t("inspect", "page.inspect", "Describe one element: role, name, value, whether it is editable.", json!({"tab": tab(), "ref": r()}), &["tab", "ref"]),
-        t("click", "input.click", "Click an element. Returns what changed on the page. Check `applied` on errors before retrying.", json!({"tab": tab(), "ref": r(), "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer", "description": "1 or 2"}, "expect_download": b("Wait up to 60 s for a download this click starts"), "expect": expect()}), &["tab", "ref"]),
-        t("type", "input.type", "Type text into a field and read it back. Replaces the field's content unless replace=false.", json!({"tab": tab(), "ref": r(), "text": s("Text to type"), "replace": b("Replace existing content (default true)"), "submit": b("Press Enter afterwards if the text was entered correctly"), "expect": expect()}), &["tab", "ref", "text"]),
+        t("click", "input.click", click_desc, click, click_req),
+        t("type", "input.type", "Type text into a field and read it back. Replaces the field's content unless replace=false. Date, time, colour and range fields take their value as 2024-12-31, 13:45, #12ab34 or a number.", json!({"tab": tab(), "ref": r(), "text": s("Text to type"), "replace": b("Replace existing content (default true)"), "submit": b("Press Enter afterwards if the text was entered correctly"), "expect": expect()}), &["tab", "ref", "text"]),
         t("press", "input.press", "Press one key combination, e.g. Enter, Escape, Control+A. With ref, only if focus is in that field.", json!({"tab": tab(), "keys": s("One combination"), "ref": r(), "expect": expect()}), &["tab", "keys"]),
         t("scroll", "input.scroll", "Scroll the page, or the scrollable element ref, by viewports.", json!({"tab": tab(), "direction": {"type": "string", "enum": ["down", "up"]}, "amount": {"type": "number", "description": "Viewports (default 0.9)"}, "ref": r()}), &["tab", "direction"]),
         t("select", "input.select", "Choose options of a select element by value or label.", json!({"tab": tab(), "ref": r(), "values": {"type": "array", "items": {"type": "string"}}, "expect": expect()}), &["tab", "ref", "values"]),
         t("hover", "input.hover", "Move the pointer over an element.", json!({"tab": tab(), "ref": r()}), &["tab", "ref"]),
+        t("drag", "input.drag", "Drag an element and drop it on another (both must fit on screen together). Drop targets that aren't controls (a named region, list or table) have refs in a full snapshot (interactive=false). Works for HTML drag and drop and pointer-driven drags.", drag, &["tab", "ref"]),
         t("screenshot", "page.screenshot", "Screenshot of the viewport as a PNG image.", json!({"tab": tab(), "labels": b("Draw each ref of the last snapshot on the image")}), &["tab"]),
         t("dialog", "dialog.answer", "Answer a JavaScript dialog (the id comes from a dialog_open error or event).", json!({"tab": tab(), "dialog": s("Dialog id"), "accept": b("Accept (true) or dismiss"), "text": s("Text for a prompt")}), &["tab", "dialog", "accept"]),
         t("upload", "files.set", "Set files on a file input (ref) or a file chooser (chooser). Paths must be absolute and in the allowed folders.", json!({"tab": tab(), "ref": r(), "chooser": s("Chooser id from a filechooser event"), "paths": {"type": "array", "items": {"type": "string"}}}), &["tab", "paths"]),
@@ -119,6 +134,8 @@ fn events_text(events: &[Value], only_notable: bool, last: usize) -> Option<Stri
 /// Connections by key, opened on first use.
 struct Pool {
     default: Target,
+    /// config.toml `mcp_coordinates`: click and drag take viewport points too.
+    coordinates: bool,
     session: String,
     conns: HashMap<String, Conn>,
 }
@@ -247,10 +264,10 @@ fn handle(pool: &mut Pool, msg: &Value) -> Option<Value> {
             "serverInfo": {"name": "abu", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": tools().iter().map(tool_json).collect::<Vec<_>>()})),
+        "tools/list" => ok(json!({"tools": tools(pool.coordinates).iter().map(tool_json).collect::<Vec<_>>()})),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else { return Some(rpc_error(id, -32602, "missing tool name")) };
-            let Some(tool) = tools().into_iter().find(|t| t.name == name) else { return Some(rpc_error(id, -32602, &format!("unknown tool `{name}`"))) };
+            let Some(tool) = tools(pool.coordinates).into_iter().find(|t| t.name == name) else { return Some(rpc_error(id, -32602, &format!("unknown tool `{name}`"))) };
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(a) => a.clone(),
@@ -265,7 +282,8 @@ fn handle(pool: &mut Pool, msg: &Value) -> Option<Value> {
 }
 
 pub fn run(o: &Opts) -> Result<(), String> {
-    let mut pool = Pool { default: o.target(), session: o.session.clone().unwrap_or_else(|| "agent".into()), conns: HashMap::new() };
+    let coordinates = crate::config::load().is_ok_and(|c| c.mcp_coordinates);
+    let mut pool = Pool { default: o.target(), coordinates, session: o.session.clone().unwrap_or_else(|| "agent".into()), conns: HashMap::new() };
     let mut out = io::stdout();
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -288,7 +306,7 @@ mod tests {
     use super::*;
 
     fn pool() -> Pool {
-        Pool { default: Target::default(), session: "t".into(), conns: HashMap::new() }
+        Pool { default: Target::default(), coordinates: false, session: "t".into(), conns: HashMap::new() }
     }
 
     fn rpc(p: &mut Pool, v: Value) -> Option<Value> {
@@ -316,13 +334,20 @@ mod tests {
         let r = rpc(&mut p, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"snapshot") && names.contains(&"events") && !names.iter().any(|n| n.contains("eval") || *n == "call"));
-        for t in tools() {
-            for forbidden in ["x", "y", "strategy", "expression"] {
+        for t in tools(false) {
+            for forbidden in ["x", "y", "to_x", "to_y", "strategy", "expression"] {
                 assert!(t.props.get(forbidden).is_none(), "{} offers {forbidden}", t.name);
             }
         }
-        for n in ["click", "type", "press", "select"] {
-            assert!(tools().iter().find(|t| t.name == n).unwrap().props.get("expect").is_some(), "{n} lacks expect");
+        for t in tools(true) {
+            assert!(t.props.get("strategy").is_none() && t.props.get("expression").is_none(), "{}", t.name);
+        }
+        let opted = tools(true);
+        let click = opted.iter().find(|t| t.name == "click").unwrap();
+        assert!(click.props.get("x").is_some() && click.required == ["tab"]);
+        assert!(opted.iter().find(|t| t.name == "drag").unwrap().props.get("to_x").is_some());
+        for n in ["click", "type", "press", "select", "drag"] {
+            assert!(tools(false).iter().find(|t| t.name == n).unwrap().props.get("expect").is_some(), "{n} lacks expect");
         }
     }
 

@@ -21,8 +21,8 @@ export function orDialog<T>(tab: number, p: Promise<T>): Promise<T | typeof DIAL
 }
 
 /** A CDP command that gives up with dialog_open when a dialog blocks the page (the renderer would hang). */
-export async function send<T = any>(tab: number, method: string, params: object = {}): Promise<T> {
-  const r = await orDialog(tab, cdp<T>(tab, method, params));
+export async function send<T = any>(tab: number, method: string, params: object = {}, ms?: number): Promise<T> {
+  const r = await orDialog(tab, cdp<T>(tab, method, params, ms));
   if (r === DIALOG) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
   return r as T;
 }
@@ -312,27 +312,37 @@ const ARM = String.raw`function(field, g) {
   const holds = () => print() === f0 && urlOk() && valueOk() && formOk();
   const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, holds};
   const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
-  const on = e => {
+  // A listener on window doesn't see into closed shadow roots: each closed root on the way to the element
+  // gets one too. Level i sees the host of the next closed root down (the innermost sees the element) and
+  // stops what lands elsewhere; the innermost counts what reaches the element.
+  const roots = [];
+  for (let r = el.getRootNode(); r instanceof ShadowRoot; r = r.host.getRootNode()) if (r.mode !== 'open') roots.unshift(r);
+  const on = (e, i) => {
     // detail 0: a click the browser made itself (Enter submitting a form): the key that caused it was checked
     if (!e.isTrusted || (e.type === 'click' && e.detail === 0)) return;
     const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); st.blocked++; };
     if (!holds()) { st.changed = true; return stop(); }
-    const path = e.composedPath();
+    const path = e.composedPath(), inner = i === roots.length, anchor = inner ? el : roots[i].host;
     if (MOUSE.test(e.type)) {
-      if (!path.includes(el)) { st.stray++; return stop(); }
+      if (!path.includes(anchor)) { st.stray++; return stop(); }
+      if (!inner) return;
       if (e.type === 'mousedown') st.down = true;
       else if (e.type === 'mouseup') st.up = true;
       else if (e.type === 'click' || e.type === 'auxclick') st.click = true;
     } else {
       const b = box(el);
-      if (g.focus && !path.includes(el) && !(b && path.includes(b))) { st.stray++; return stop(); }
-      st.keys++;
+      if (g.focus && !path.includes(anchor) && !(inner && b && path.includes(b))) { st.stray++; return stop(); }
+      if (inner) st.keys++;
     }
   };
-  g.types.forEach(t => addEventListener(t, on, {capture: true, passive: false}));
+  const offs = [window, ...roots].map((t, i) => {
+    const h = e => on(e, i);
+    g.types.forEach(type => t.addEventListener(type, h, {capture: true, passive: false}));
+    return () => g.types.forEach(type => t.removeEventListener(type, h, {capture: true}));
+  });
   const arms = globalThis.__abuArms || (globalThis.__abuArms = {});
   const token = Math.random().toString(36).slice(2);
-  st.off = () => { g.types.forEach(t => removeEventListener(t, on, {capture: true})); delete arms[token]; };
+  st.off = () => { offs.forEach(off => off()); delete arms[token]; };
   setTimeout(st.off, 120000);
   arms[token] = st;
   return {token};

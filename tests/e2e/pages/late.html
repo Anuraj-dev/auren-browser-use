@@ -1,0 +1,7 @@
+<!doctype html>
+<title>Late</title>
+<h1>Late</h1>
+<p id=spinner>Loading results</p>
+<script>
+  setTimeout(() => { spinner.remove(); const p = document.createElement("p"); p.textContent = "3 results found"; document.body.append(p); }, 1200);
+</script>

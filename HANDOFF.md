@@ -73,6 +73,7 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
    # allow = ["github.com"]                             # when set, only these
    upload_dirs = ["~/Downloads"]                       # uploads only from these folders, files you own
    idle_detach = 30
+   # mcp_coordinates = true                           # let MCP agents click and drop at points (canvases)
    ```
 5. **Check it:**
    ```sh
@@ -116,6 +117,12 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
   changes, such pages are refused, not allowed.
 - The test that a frame turning blocked mid-read is never returned is probabilistic: 24 of 24 runs passed, and
   the first snapshot leaked without the fix.
+- A page that keeps another extension's frame in it (a writing assistant's panel) can't be worked on: Chrome
+  refuses the debugger there (`extension_frame`). Frames that come and go while a page loads are survived.
+- Drop targets need a ref: a named container (region, list, table, ...) in a full snapshot, or a point with
+  `mcp_coordinates`. A plain `div` with no role or name can't be named otherwise.
+- The background-tab screenshot hang the bench saw in Helium didn't happen in Chromium; screenshots now keep
+  the tab drawing and fail after 10 s instead of 30, and MCP offers `activate`. Not re-tested in Helium.
 
 ## Phase 2 plan
 

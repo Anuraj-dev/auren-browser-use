@@ -1,0 +1,28 @@
+<!doctype html>
+<title>Widgets</title>
+<h1>Widgets</h1>
+<label>Birthday <input id=date type=date></label>
+<label>Alarm <input id=time type=time></label>
+<label>Accent <input id=color type=color value="#000000"></label>
+<label>Volume <input id=range type=range min=0 max=100 value=10></label>
+<select multiple aria-label="Toppings"><option>Cheese</option><option>Olives</option></select>
+<div id=open></div>
+<div id=closed></div>
+<div id=swap></div>
+<script>
+  const log = [];
+  for (const id of ["date", "time", "color", "range"]) document.getElementById(id).addEventListener("change", (e) => log.push(id + "=" + e.target.value));
+  for (const mode of ["open", "closed"]) {
+    const b = document.createElement("button");
+    b.textContent = mode + " shadow button";
+    b.onclick = (e) => log.push(mode + ":" + e.isTrusted);
+    document.getElementById(mode).attachShadow({ mode }).append(b);
+  }
+  // In a closed root: the button hides as the pointer arrives, and a decoy takes the press.
+  const root = document.getElementById("swap").attachShadow({ mode: "closed" });
+  root.innerHTML = '<div style="position:relative"><button id=decoy style="position:absolute;inset:0">decoy</button><button id=target style="position:relative">swap button</button></div>';
+  const target = root.getElementById("target");
+  target.addEventListener("mousemove", () => (target.style.visibility = "hidden"));
+  target.onclick = () => log.push("swap:target");
+  root.getElementById("decoy").onclick = () => log.push("swap:decoy");
+</script>

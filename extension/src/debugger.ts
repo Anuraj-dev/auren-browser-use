@@ -4,7 +4,7 @@
  * Attachments and cancellations are journaled in chrome.storage.session, so a restarted worker can let go of
  * what the previous one attached and still honours the user's Cancel.
  */
-import { fail } from "./errors";
+import { AbuError, fail } from "./errors";
 import { emit } from "./link";
 import { getPolicy } from "./policy";
 import { inTab } from "./queue";
@@ -12,6 +12,9 @@ import { sessionOf } from "./tabs";
 
 const attached = new Set<number>();
 const cancelled = new Set<number>();
+// Attachments Chrome dropped while abu was using them (not the user's Cancel): page work re-attaches.
+const lost = new Set<number>();
+const reattaching = new Map<number, Promise<void>>();
 const turns = new Map<string, Set<number>>();
 const idle = new Map<number, ReturnType<typeof setTimeout>>();
 const dialogs = new Map<number, { id: string; type: string }>();
@@ -35,12 +38,22 @@ export const generation = (tab: number) => generations.get(tab) ?? 0;
 
 const journal = () => chrome.storage.session.set({ debugJournal: [...attached], debugCancelled: [...cancelled] });
 
+// Chrome drops an extension's debugger from a page when a frame of another extension loads in it
+// (QuillBot, Grammarly and the like put their panels in such frames).
+const FOREIGN = /of different extension/i;
+const GONE = /not attached|detached while handling|of different extension/i;
+// Commands that may have reached the page when their attachment went away mid-command: never sent twice.
+const ACTS = /^(Input\.|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog)$|DOM\.setFileInputFiles$|Runtime\.(evaluate|callFunctionOn)$)/;
+const foreign = (method: string, detail: string): never =>
+  fail("extension_frame", "another extension has a frame in this page, and Chrome doesn't let abu debug a page while it does: try again, or turn that extension off for this site", undefined, { method, detail, untrusted: true });
+
 /**
  * One DevTools command, bounded: a command Chrome doesn't answer within `ms` resets the attachment (so the
  * tab's queue is released and nothing half-done lingers) and fails with `timeout`. Commands left waiting
- * behind an open dialog are not reset: answering the dialog unblocks them.
+ * behind an open dialog are not reset: answering the dialog unblocks them. An attachment Chrome dropped is
+ * re-made (for up to about 2.5 s), and the command sent again when it can't have reached the page.
  */
-export async function cdp<T = any>(tab: number, method: string, params: object = {}, ms = 30_000): Promise<T> {
+export async function cdp<T = any>(tab: number, method: string, params: object = {}, ms = 30_000, retries = 5): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = Symbol();
   try {
@@ -54,12 +67,35 @@ export async function cdp<T = any>(tab: number, method: string, params: object =
     }
     return r as T;
   } catch (e) {
+    if (e instanceof AbuError) throw e;
     const msg = String(e instanceof Error ? e.message : e);
-    if (/not attached|detached/i.test(msg) && attached.delete(tab)) void journal();
+    if (GONE.test(msg)) {
+      if (attached.delete(tab)) {
+        lost.add(tab);
+        forget(tab);
+        void journal();
+        // Chrome may have refused just this command and kept the attachment: let go of it for sure.
+        if (FOREIGN.test(msg)) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+      }
+      refuseIfCancelled(tab);
+      if (lost.has(tab) && retries > 0) {
+        // Chrome keeps dropping it while the other extension's frame loads: wait a little longer each time.
+        await new Promise((r) => setTimeout(r, Math.min(1000, 100 * 2 ** (5 - retries))));
+        await reattach(tab);
+        if (/not attached/i.test(msg) || !ACTS.test(method)) return cdp(tab, method, params, ms, retries - 1);
+      }
+      if (FOREIGN.test(msg)) foreign(method, msg.slice(0, 300));
+    }
     return fail("cdp_error", "Chrome refused a DevTools command", undefined, { method, detail: msg.slice(0, 300), untrusted: true });
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Re-makes an attachment Chrome dropped (one at a time per tab). */
+function reattach(tab: number): Promise<void> {
+  if (!reattaching.has(tab)) reattaching.set(tab, connect(tab).then(() => touch(tab)).finally(() => reattaching.delete(tab)));
+  return reattaching.get(tab)!;
 }
 
 /** Puts a tab into the session's turn as soon as a request for it arrives (turn.end waits for it). */
@@ -75,35 +111,69 @@ const SETUP: [string, object][] = [
   ["Page.setInterceptFileChooserDialog", { enabled: true }],
 ];
 
-/** Attaches if needed (all or nothing) and counts this as page work for the session's turn. */
-export async function attach(tab: number, session: string): Promise<void> {
-  const refuseIfCancelled = () => {
-    if (cancelled.has(tab)) fail("user_cancelled", "the user cancelled debugging in this tab: it can be used again after turn.end");
-  };
-  refuseIfCancelled();
-  if (!attached.has(tab)) {
+const refuseIfCancelled = (tab: number) => {
+  if (cancelled.has(tab)) fail("user_cancelled", "the user cancelled debugging in this tab: it can be used again after turn.end");
+};
+
+/**
+ * Attaches and sets the tab up, all or nothing. While another extension's frame loads in the page, Chrome
+ * refuses or drops the attachment, so that is tried again for about 3 s; a frame that stays makes the page
+ * one abu can't work on (`extension_frame`).
+ */
+async function connect(tab: number): Promise<void> {
+  for (let i = 0; ; i++) {
+    refuseIfCancelled(tab);
     try {
-      await chrome.debugger.attach({ tabId: tab }, "1.3");
+      return await connectOnce(tab);
     } catch (e) {
-      const msg = String(e instanceof Error ? e.message : e);
-      if (/already attached/i.test(msg)) fail("debugger_busy", "DevTools or another extension is debugging this tab");
-      fail("unsupported_page", "this page can't be debugged (a browser or extension page)");
-    }
-    attached.add(tab);
-    generations.set(tab, generation(tab) + 1);
-    try {
-      await journal();
-      for (const [method, params] of SETUP) {
-        await cdp(tab, method, params);
-        refuseIfCancelled();
-        if (!attached.has(tab)) fail("cdp_error", "the debugger went away while attaching");
-      }
-    } catch (e) {
-      await detach(tab);
-      refuseIfCancelled();
-      throw e;
+      const detail = String((e as any)?.data?.detail ?? "");
+      const dropped = e instanceof AbuError && (e.code === "extension_frame" || (e.code === "cdp_error" && GONE.test(detail)));
+      if (!dropped) throw e;
+      if (i >= 5) foreign((e as any).data?.method ?? "attach", detail);
+      await new Promise((r) => setTimeout(r, 200 * (i + 1)));
     }
   }
+}
+
+async function connectOnce(tab: number, again = false): Promise<void> {
+  try {
+    await chrome.debugger.attach({ tabId: tab }, "1.3");
+  } catch (e) {
+    const msg = String(e instanceof Error ? e.message : e);
+    if (/already attached/i.test(msg)) {
+      // Chrome says so when this extension still holds the tab: an attachment it dropped only in part. Let go
+      // of it (this detaches abu only) and attach once more.
+      if (!again) {
+        await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+        return connectOnce(tab, true);
+      }
+      fail("debugger_busy", "DevTools or another extension is debugging this tab");
+    }
+    if (/no tab with/i.test(msg)) fail("no_tab", "there is no tab with that id (it was closed)");
+    if (FOREIGN.test(msg)) foreign("attach", msg.slice(0, 300));
+    fail("unsupported_page", "this page can't be debugged (a browser or extension page)", undefined, { detail: msg.slice(0, 300), untrusted: true });
+  }
+  attached.add(tab);
+  lost.delete(tab);
+  generations.set(tab, generation(tab) + 1);
+  try {
+    await journal();
+    for (const [method, params] of SETUP) {
+      await cdp(tab, method, params, 30_000, 0);
+      refuseIfCancelled(tab);
+      if (!attached.has(tab)) fail("cdp_error", "the debugger went away while attaching", undefined, { method, detail: "detached" });
+    }
+  } catch (e) {
+    await detach(tab);
+    refuseIfCancelled(tab);
+    throw e;
+  }
+}
+
+/** Attaches if needed and counts this as page work for the session's turn. */
+export async function attach(tab: number, session: string): Promise<void> {
+  refuseIfCancelled(tab);
+  if (!attached.has(tab)) await connect(tab);
   enterTurn(session, tab);
   touch(tab);
 }
@@ -125,6 +195,7 @@ function forget(tab: number) {
 
 async function detach(tab: number): Promise<boolean> {
   forget(tab);
+  lost.delete(tab);
   if (!attached.delete(tab)) return false;
   await journal();
   await chrome.debugger.detach({ tabId: tab }).catch(() => {});
@@ -173,15 +244,22 @@ export function watch() {
   chrome.debugger.onDetach.addListener((source, reason) => {
     const tab = source.tabId;
     if (tab === undefined) return;
-    attached.delete(tab);
+    const was = attached.delete(tab);
     forget(tab);
-    if (reason === "canceled_by_user") cancelled.add(tab);
+    // Only the user's Cancel is news: a closed tab says tab.closed, and a dropped attachment is re-made.
+    if (reason !== "canceled_by_user") {
+      if (was) lost.add(tab);
+      return void journal();
+    }
+    lost.delete(tab);
+    cancelled.add(tab);
     void journal();
     const holder = sessionOf(tab);
     if (holder) emit("debugger.detached", { tab, reason }, holder);
   });
   chrome.tabs.onRemoved.addListener((tab) => {
     forget(tab);
+    lost.delete(tab);
     if (attached.delete(tab) || cancelled.delete(tab)) void journal();
   });
   chrome.debugger.onEvent.addListener((source, method, params: any) => {

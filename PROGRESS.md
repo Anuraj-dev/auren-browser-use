@@ -135,6 +135,37 @@ Sent to the M4 implementer: escape every page `<`; keep outcomes next to observa
 - #7: skipped the 300 ms connect deadline; a local Unix connect doesn't block unless the accept backlog is full, and std has no connect timeout.
 - Behaviour changes: `"id": null` now gets -32600 instead of being dropped; a `null` tool argument counts as absent.
 
+## Bench round (ABU vs OBU report, 2026-12-09)
+
+The owner's agent compared abu with Open Browser Use (browser-use-bench REPORT.md). Each claim checked first:
+code read, then reproduced in throwaway Chromium (QuillBot's copy loaded only there).
+- #1 another extension's frame: confirmed, the cause is Chrome's rule that an extension may not debug a page
+  holding another extension's frame. It drops the attachment while such a frame loads, and refuses to attach
+  while one is there. abu now re-attaches for about 3 s, sends a command again only if it can't have reached
+  the page, and settles by the tab's load state when the attachment changed under it. A frame that stays is
+  `extension_frame`. QuillBot repro: navigate 4/4 failed before, 10/10 passed after.
+- #2 snapshot of a loading page was empty: waits up to 10 s for the navigation to commit and the document to
+  be parsed, re-checks the policy on what committed, else `loading: true`.
+- #3 background screenshot hang: not reproduced in Chromium (headed, 99 ms). Screenshots keep the tab drawing
+  (element.live), fail after 10 s with a hint, and MCP offers `activate`. Not re-tested in Helium.
+- #4 node cap: 5,000 → 100,000; `page.snapshot` takes `find` (matching lines with their row or list item)
+  and `ref` (one element's subtree). Named containers get refs in full snapshots.
+- #5 closed shadow roots: the guard listened on window only, where closed roots are invisible; each closed
+  root on the way to the target now has its own listener. Date, time and colour inputs are one line each
+  (Chrome's parts inside gave the doubled names); `input.type` sets their value. Colour inputs are listed.
+- #6 animated pages: the settle wait ignores an element's attribute changes after its second one (2.2 s → ~0.3 s).
+- #7 new: `page.wait`, `input.drag` (HTML drag via Input.setInterceptDrags, or pointer moves), coordinate
+  clicks and drops over MCP behind `mcp_coordinates = true`.
+- #8 `debugger.detached` only for the user's Cancel; `tabs` shows `active`; screenshot labels go beside
+  their box. Helium's occasional `unsupported_page` not reproduced; attach errors now carry Chrome's words.
+- Found along the way: a DevTools `timeout` was reported as `cdp_error` (the catch re-wrapped it). When
+  Chrome refuses a command over another extension's frame it may keep the attachment: abu now detaches it
+  for sure, and an attach that says "already attached" (only ever abu's own) detaches and tries once more.
+  Without that, the leftover attachment kept the debugging bar up and gave `debugger_busy` (2 of 3 suite runs).
+Tests: e2e `test_bench.py` (9; 7 fail on the old extension, the closed-tab event test and the MCP listing
+don't depend on it), with a fixture extension that puts frames in pages. 43 e2e (3 full runs in a row) and
+73 Rust tests pass; the QuillBot repro passes 6/6 on the final build.
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

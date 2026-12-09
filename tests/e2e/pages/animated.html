@@ -1,0 +1,10 @@
+<!doctype html>
+<title>Animated</title>
+<h1>Animated</h1>
+<div id=mover style="position:relative;width:40px;height:20px;background:#c33">x</div>
+<button onclick="done.textContent = 'Saved'">Save</button>
+<p id=done></p>
+<script>
+  let x = 0;
+  setInterval(() => { x = (x + 9) % 300; mover.style.left = x + "px"; }, 50);
+</script>

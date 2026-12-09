@@ -4,7 +4,7 @@ Everything lives in a fresh temp folder: user-data-dir, HOME and every XDG_* var
 included), and the native messaging manifest (under the user-data-dir, where a custom-data-dir Chromium
 looks). Test pages are served from tests/e2e/pages on 127.0.0.1. Only processes started here are stopped.
 
-    with Browser() as b:                 # headless; Browser(headed=True) for app windows
+    with Browser() as b:                 # headless; Browser(headed=True) for app windows; extensions=(more,)
         tab = b.c.call("tabs.open", url=b.url("form.html"))["tab"]
 """
 
@@ -30,6 +30,7 @@ import abu_client  # noqa: E402
 ABU = ROOT / "target" / "debug" / "abu"
 EXT = ROOT / "extension" / "dist"
 PAGES = Path(__file__).resolve().parent / "pages"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 EXT_ID = "donbilffiffmfmjlggnbhllhgelpdpim"
 REAL_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", "")      # before a Browser overrides it, for a relative WAYLAND_DISPLAY
 CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser")
@@ -39,10 +40,26 @@ class _Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        if self.path.startswith("/slow"):           # nothing at all for 2 s, then a page
+            time.sleep(2)
+            body = b"<!doctype html><title>Slow page</title><h1>Slow page</h1><button>Slow button</button>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:                 # the tab was closed first
+                pass
+            return
+        super().do_GET()
+
 
 class Browser:
-    def __init__(self, headed: bool = False, session: str = "e2e", config: str = "", args: tuple[str, ...] = ()):
-        self.headed, self.session, self.config, self.args = headed, session, config, args
+    def __init__(self, headed: bool = False, session: str = "e2e", config: str = "", args: tuple[str, ...] = (),
+                 extensions: tuple[Path, ...] = ()):
+        self.headed, self.session, self.config, self.args, self.extensions = headed, session, config, args, extensions
         self.procs: list[subprocess.Popen] = []
 
     def __enter__(self) -> "Browser":
@@ -92,7 +109,7 @@ class Browser:
     def launch(self, *args: str) -> subprocess.Popen:
         """Starts Chromium on this user-data-dir (a second launch hands its args to the running one)."""
         cmd = [CHROMIUM, f"--user-data-dir={self.udd}", "--no-first-run", "--no-default-browser-check",
-               "--disable-features=DisableLoadExtensionCommandLineSwitch", f"--load-extension={EXT}",
+               "--disable-features=DisableLoadExtensionCommandLineSwitch", f"--load-extension={','.join(map(str, (EXT, *self.extensions)))}",
                "--password-store=basic", "--disable-background-networking"]
         if not self.headed:
             cmd.append("--headless=new")

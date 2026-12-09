@@ -211,8 +211,8 @@ Asked for: upload settings with full access, agent (MCP) setup and a cleaner set
 what this machine has, and every step doable by an agent as well as by hand.
 - Uploads default to `~/Downloads` (owner's answer). The setup screen and `abu setup uploads off|downloads|full`
   write `upload_dirs` in place, keeping comments and other keys. The host rereads it on each upload.
-- Agents: Claude Code (through its CLI), Codex, Gemini CLI, Cursor, OpenCode, Windsurf and VS Code, listed
-  only when installed. Enter or `abu setup agent <name>` adds abu; x or `--remove` takes it out. A settings
+- Agents: Claude Code (through its CLI), Codex, Antigravity CLI (`agy`, Gemini CLI's successor), OpenCode and
+  Grok (xAI's CLI, the same TOML as Codex), listed only when installed. Enter or `abu setup agent <name>` adds abu; x or `--remove` takes it out. A settings
   file abu can't parse (JSON with comments) is never rewritten: the screen shows the entry to add by hand.
 - Browsers are listed only when installed (or already set up). One "next step" model drives Enter, `abu setup
   <browser>` and `abu doctor --json`: register, load, turn on, reload, file access.

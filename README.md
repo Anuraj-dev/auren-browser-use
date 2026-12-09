@@ -35,7 +35,7 @@ command:
 
 ```sh
 abu setup brave            # let Brave start abu, then open a setup page in the profile that still needs the extension
-abu setup agent claude     # add abu to an agent's MCP settings: claude, codex, gemini, cursor, opencode, windsurf, vscode, all
+abu setup agent claude     # add abu to an agent's MCP settings: claude, codex, agy, opencode, grok, all
 abu setup uploads full     # off | downloads (the default: ~/Downloads) | full (any file you can read)
 abu doctor                 # the status as text (--json for agents); exit code 0 when a profile is connected
 ```

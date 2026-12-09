@@ -387,7 +387,7 @@ mod tests {
 /// What `abu setup` sets up besides browsers.
 #[derive(Subcommand)]
 pub enum SetupWhat {
-    /// Add abu to an agent's MCP settings: claude, codex, gemini, cursor, opencode, windsurf, vscode, or all
+    /// Add abu to an agent's MCP settings: claude, codex, agy, opencode, grok, or all
     Agent {
         name: String,
         /// Take abu out instead
@@ -424,7 +424,7 @@ pub fn setup_what(w: SetupWhat) -> Result<(), String> {
                 a
             };
             if chosen.is_empty() {
-                return Err("no agent found: install one (Claude Code, Codex, Gemini CLI, Cursor, OpenCode, Windsurf or VS Code), or add abu by hand: command `abu`, args [\"mcp\"]".into());
+                return Err("no agent found: install one (Claude Code, Codex, Antigravity CLI, OpenCode or Grok), or add abu by hand: command `abu`, args [\"mcp\"]".into());
             }
             let mut failed = false;
             for a in chosen {

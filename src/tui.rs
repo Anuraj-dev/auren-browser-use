@@ -966,8 +966,9 @@ mod tests {
     /// Two agents (one with abu added) found in a temporary home.
     fn with_agents(a: &mut App, home: &Path) {
         std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::fs::create_dir_all(home.join(".gemini")).unwrap();
-        std::fs::write(home.join(".gemini/settings.json"), r#"{"mcpServers": {"abu": {"command": "/opt/abu", "args": ["mcp"]}}}"#).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::fs::write(home.join(".gemini/config/mcp_config.json"), r#"{"mcpServers": {"abu": {"command": "/opt/abu", "args": ["mcp"]}}}"#).unwrap();
         a.me = Ok(PathBuf::from("/opt/abu"));
         a.scan.as_mut().unwrap().agents = agents::scan(home, std::ffi::OsStr::new(""), Path::new("/opt/abu"));
     }
@@ -989,7 +990,7 @@ mod tests {
         with_agents(&mut a, &tmp("look"));
         let big = render(&a, 80, 24);
         for s in ["abu setup", "Brave connected · 1 agent added", "Browsers", "› Brave", "Set up", "Chromium", "Agents", "Codex", "Not added",
-                  "Gemini CLI", "Added", "Files", "Uploads", "Downloads", "Brave can't start abu yet", "Connected in Personal",
+                  "Antigravity CLI", "Added", "Files", "Uploads", "Downloads", "Brave can't start abu yet", "Connected in Personal",
                   "Next: let Brave start abu", "Enter let it start abu", "q quit"] {
             assert!(big.contains(s), "{s} missing in\n{big}");
         }
@@ -1008,7 +1009,7 @@ mod tests {
         assert!(out.contains("abu isn't in Codex's MCP servers") && out.contains("Enter add abu") && !out.contains("x remove"), "{out}");
         press(&mut a, KeyCode::Down);
         let out = render(&a, 80, 24);
-        assert!(out.contains("abu is in Gemini CLI's MCP servers") && out.contains("x remove") && !out.contains("Enter"), "{out}");
+        assert!(out.contains("abu is in Antigravity CLI's MCP servers") && out.contains("x remove") && !out.contains("Enter"), "{out}");
         press(&mut a, KeyCode::Down);
         let out = render(&a, 80, 24);
         assert!(out.contains("● Downloads folder") && out.contains("○ Full access") && out.contains("←→ change"), "{out}");
@@ -1140,10 +1141,10 @@ mod tests {
         a.sel = 2; // Codex
         assert_eq!(press(&mut a, KeyCode::Enter), Flow::Rescan);
         assert!(std::fs::read_to_string(home.join(".codex/config.toml")).unwrap().contains("[mcp_servers.abu]\ncommand = \"/opt/abu\""));
-        a.sel = 3; // Gemini, added
+        a.sel = 3; // Antigravity, added
         assert_eq!(press(&mut a, KeyCode::Enter), Flow::Stay);
         assert_eq!(press(&mut a, KeyCode::Char('x')), Flow::Rescan);
-        assert!(!std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap().contains("abu"));
+        assert!(!std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap().contains("abu"));
     }
 
     #[test]

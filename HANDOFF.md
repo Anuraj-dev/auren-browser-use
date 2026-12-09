@@ -60,7 +60,7 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
    `abu doctor --json`; every step is a command:
    ```sh
    abu setup brave                # register, unpack, open a setup page in the profile that needs the extension
-   abu setup agent claude         # or codex, gemini, cursor, opencode, windsurf, vscode, all; --remove takes it out
+   abu setup agent claude         # or codex, agy, opencode, grok, all; --remove takes it out
    abu setup uploads downloads    # off | downloads (default) | full
    ```
    Flatpak and Snap builds can't start a native host and are reported as unsupported.

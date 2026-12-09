@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 /// Where an agent keeps its MCP servers, and in what shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Format {
-    /// JSON: `{<servers>: {"abu": {"command", "args"}}}`, with an optional `"type": "stdio"`.
-    Json { servers: &'static str, typed: bool },
+    /// JSON: `{"mcpServers": {"abu": {"command", "args"}}}`.
+    Json,
     /// OpenCode's JSON: `{"mcp": {"abu": {"type": "local", "command": [abu, "mcp"], "enabled": true}}}`.
     OpenCode,
-    /// Codex's TOML: `[mcp_servers.abu]` with `command` and `args`.
-    CodexToml,
+    /// TOML (Codex, Grok): `[mcp_servers.abu]` with `command` and `args`.
+    Toml,
     /// Claude Code: its CLI writes ~/.claude.json, which running sessions rewrite too; read only here.
     ClaudeCli,
 }
@@ -34,12 +34,11 @@ pub struct Kind {
 
 pub const KINDS: &[Kind] = &[
     Kind { key: "claude", name: "Claude Code", commands: &["claude"], dir: ".claude", file: ".claude.json", format: Format::ClaudeCli },
-    Kind { key: "codex", name: "Codex", commands: &["codex"], dir: ".codex", file: ".codex/config.toml", format: Format::CodexToml },
-    Kind { key: "gemini", name: "Gemini CLI", commands: &["gemini"], dir: ".gemini", file: ".gemini/settings.json", format: Format::Json { servers: "mcpServers", typed: false } },
-    Kind { key: "cursor", name: "Cursor", commands: &["cursor", "cursor-agent"], dir: ".cursor", file: ".cursor/mcp.json", format: Format::Json { servers: "mcpServers", typed: false } },
+    Kind { key: "codex", name: "Codex", commands: &["codex"], dir: ".codex", file: ".codex/config.toml", format: Format::Toml },
+    // Google's successor to Gemini CLI.
+    Kind { key: "agy", name: "Antigravity CLI", commands: &["agy"], dir: ".gemini/antigravity-cli", file: ".gemini/config/mcp_config.json", format: Format::Json },
     Kind { key: "opencode", name: "OpenCode", commands: &["opencode"], dir: ".config/opencode", file: ".config/opencode/opencode.json", format: Format::OpenCode },
-    Kind { key: "windsurf", name: "Windsurf", commands: &["windsurf"], dir: ".codeium/windsurf", file: ".codeium/windsurf/mcp_config.json", format: Format::Json { servers: "mcpServers", typed: false } },
-    Kind { key: "vscode", name: "VS Code", commands: &["code"], dir: ".config/Code/User", file: ".config/Code/User/mcp.json", format: Format::Json { servers: "servers", typed: true } },
+    Kind { key: "grok", name: "Grok", commands: &["grok"], dir: ".grok", file: ".grok/config.toml", format: Format::Toml },
 ];
 
 pub fn kind(key: &str) -> Option<&'static Kind> {
@@ -104,7 +103,7 @@ fn entry_command(k: &Kind, file: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    if k.format == Format::CodexToml {
+    if k.format == Format::Toml {
         let v: toml::Table = toml::from_str(&text).map_err(|e| e.message().to_owned())?;
         let entry = v.get("mcp_servers").and_then(|s| s.get("abu"));
         return Ok(entry.map(|e| e.get("command").and_then(toml::Value::as_str).unwrap_or_default().to_owned()));
@@ -114,10 +113,10 @@ fn entry_command(k: &Kind, file: &Path) -> Result<Option<String>, String> {
     }
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("not plain JSON ({e})"))?;
     let entry = match k.format {
-        Format::Json { servers, .. } => v.get(servers).and_then(|s| s.get("abu")).cloned(),
+        Format::Json => v.pointer("/mcpServers/abu").cloned(),
         Format::OpenCode => v.pointer("/mcp/abu").map(|e| json!({"command": e["command"][0]})),
         Format::ClaudeCli => v.pointer("/mcpServers/abu").cloned(),
-        Format::CodexToml => unreachable!(),
+        Format::Toml => unreachable!(),
     };
     Ok(entry.map(|e| e["command"].as_str().unwrap_or_default().to_owned()))
 }
@@ -149,7 +148,7 @@ pub fn add(a: &Agent, me: &Path) -> Result<(), String> {
             }
             run(cli, &["mcp", "add", "--scope", "user", "abu", "--", &me_s, "mcp"])
         }
-        Format::CodexToml => {
+        Format::Toml => {
             let text = read(&a.file)?;
             let block = format!("[mcp_servers.abu]\ncommand = {}\nargs = [\"mcp\"]\n", toml::Value::String(me_s));
             let kept = without_table(&text, "mcp_servers.abu");
@@ -158,12 +157,8 @@ pub fn add(a: &Agent, me: &Path) -> Result<(), String> {
             toml::from_str::<toml::Table>(&out).map_err(|e| format!("not changing {}: {}", a.file.display(), e.message()))?;
             write(&a.file, &out)
         }
-        Format::Json { servers, typed } => edit_json(&a.file, |v| {
-            let mut entry = json!({"command": me_s, "args": ["mcp"]});
-            if typed {
-                entry = json!({"type": "stdio", "command": me_s, "args": ["mcp"]});
-            }
-            object(v, servers)?.insert("abu".into(), entry);
+        Format::Json => edit_json(&a.file, |v| {
+            object(v, "mcpServers")?.insert("abu".into(), json!({"command": me_s, "args": ["mcp"]}));
             Ok(())
         }),
         Format::OpenCode => edit_json(&a.file, |v| {
@@ -177,12 +172,12 @@ pub fn add(a: &Agent, me: &Path) -> Result<(), String> {
 pub fn remove(a: &Agent) -> Result<(), String> {
     match a.kind.format {
         Format::ClaudeCli => run(a.cli.as_ref().ok_or("the claude command isn't on PATH")?, &["mcp", "remove", "--scope", "user", "abu"]),
-        Format::CodexToml => {
+        Format::Toml => {
             let text = read(&a.file)?;
             write(&a.file, &without_table(&text, "mcp_servers.abu"))
         }
-        Format::Json { servers, .. } => edit_json(&a.file, |v| {
-            object(v, servers)?.shift_remove("abu");
+        Format::Json => edit_json(&a.file, |v| {
+            object(v, "mcpServers")?.shift_remove("abu");
             Ok(())
         }),
         Format::OpenCode => edit_json(&a.file, |v| {
@@ -269,14 +264,8 @@ pub fn snippet(a: &Agent, me: &Path) -> String {
     let me = me.to_string_lossy();
     match a.kind.format {
         Format::ClaudeCli => format!("claude mcp add --scope user abu -- {me} mcp"),
-        Format::CodexToml => format!("[mcp_servers.abu]\ncommand = \"{me}\"\nargs = [\"mcp\"]"),
-        Format::Json { servers, typed } => {
-            let mut e = json!({"command": me, "args": ["mcp"]});
-            if typed {
-                e = json!({"type": "stdio", "command": me, "args": ["mcp"]});
-            }
-            serde_json::to_string_pretty(&json!({servers: {"abu": e}})).unwrap()
-        }
+        Format::Toml => format!("[mcp_servers.abu]\ncommand = \"{me}\"\nargs = [\"mcp\"]"),
+        Format::Json => serde_json::to_string_pretty(&json!({"mcpServers": {"abu": {"command": me, "args": ["mcp"]}}})).unwrap(),
         Format::OpenCode => serde_json::to_string_pretty(&json!({"mcp": {"abu": {"type": "local", "command": [me, "mcp"], "enabled": true}}})).unwrap(),
     }
 }
@@ -307,8 +296,9 @@ mod tests {
     fn json_agents_keep_the_rest_of_their_settings() {
         let home = tmp("json");
         let me = Path::new("/opt/abu");
-        fs::create_dir_all(home.join(".gemini")).unwrap();
-        let file = home.join(".gemini/settings.json");
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let file = home.join(".gemini/config/mcp_config.json");
         fs::write(&file, r#"{"theme": "dark", "mcpServers": {"other": {"command": "x"}}, "zz": 1}"#).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         let a = &scan(&home, OsStr::new(""), me)[0];
@@ -335,10 +325,11 @@ mod tests {
         let home = tmp("bare");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::create_dir_all(home.join(".gemini")).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
         fs::write(bin.join("abu"), "").unwrap();
         fs::set_permissions(bin.join("abu"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(home.join(".gemini/settings.json"), r#"{"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}"#).unwrap();
+        fs::write(home.join(".gemini/config/mcp_config.json"), r#"{"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}"#).unwrap();
         assert_eq!(scan(&home, bin.as_os_str(), &bin.join("abu"))[0].state, State::Added);
         assert_eq!(scan(&home, OsStr::new(""), &bin.join("abu"))[0].state, State::Elsewhere("abu".into()));
     }

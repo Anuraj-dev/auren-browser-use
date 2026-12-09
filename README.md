@@ -25,23 +25,32 @@ Needs Rust and Node (Node only to build the extension).
 cargo build --release
 ```
 
-## Set up a browser
+## Set up
+
+Run `abu` for the setup screen. It lists only what you have: your installed browsers, the agents found on
+this machine, and which files agents may upload. Pick a row and press Enter to do its next step.
+
+Or let an agent do it. Tell it: *"Set up abu: run `abu doctor --json` and follow it."* Every step is a
+command:
 
 ```sh
-abu                 # the TUI: what's installed, what's connected, what's missing and how to fix it
-abu setup brave     # or: let every installed browser start abu
-abu doctor          # the same status as text; exit code 0 when a profile is connected and nothing is wrong
+abu setup brave            # let Brave start abu, then open a setup page in the profile that still needs the extension
+abu setup agent claude     # add abu to an agent's MCP settings: claude, codex, gemini, cursor, opencode, windsurf, vscode, all
+abu setup uploads full     # off | downloads (the default: ~/Downloads) | full (any file you can read)
+abu doctor                 # the status as text (--json for agents); exit code 0 when a profile is connected
 ```
 
-`abu setup` registers `abu` as a native messaging host with the browser and unpacks the extension to
-`~/.local/share/abu/extension`. Then, once per browser profile:
+One step is yours: browsers let only you load an unpacked extension. `abu setup <browser>` opens a short guide
+in the right profile and puts `chrome://extensions` on your clipboard (browsers don't open that page from the
+command line). There, once per profile:
 
-1. open `chrome://extensions` and turn on **Developer mode**;
-2. **Load unpacked** and choose `~/.local/share/abu/extension`;
-3. in the extension's **Details**, turn on **Allow access to file URLs** (only needed for uploads).
+1. paste `chrome://extensions` into the address bar and turn on **Developer mode**;
+2. **Load unpacked** and choose `~/.local/share/abu/extension`.
 
-The extension connects by itself from then on. The extension's ID is fixed by the key in its manifest, so the
-same setup works on every machine.
+The extension connects by itself from then on. Uploads also need **Allow access to file URLs** in the
+extension's details; the setup screen offers that step when it's missing. The extension's ID is fixed by the
+key in its manifest, so the same setup works on every machine. After you upgrade abu, run `abu setup` again:
+a profile that runs an older build shows up as the next step.
 
 ## Use it
 
@@ -60,11 +69,11 @@ closes a user's tab.
 
 ### For agents (MCP)
 
+`abu setup agent <name>` adds it for you. By hand, in any MCP client:
+
 ```json
 {"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}
 ```
-
-In Claude Code: `claude mcp add abu -s user -- abu mcp`.
 
 The MCP server offers tabs, navigation, snapshots (whole, scoped to one element, or just the lines with some
 text), waiting for text, clicks, typing, keys, scrolling, selects, hover, drag and drop, dialogs, uploads and
@@ -86,7 +95,7 @@ print(b.call("page.snapshot", tab=tab, interactive=True)["snapshot"])
 
 - Sockets live in `$XDG_RUNTIME_DIR/abu` (0700, sockets 0600, peer uid checked). Nothing listens on the network.
 - Site lists in `~/.config/abu/config.toml`: `block = ["bank.com"]`, `allow = [...]`; `upload_dirs` names the
-  folders files may be uploaded from (none by default, so uploads are off).
+  folders files may be uploaded from (`~/Downloads` by default; `abu setup uploads off|downloads|full`).
 - Page text is marked untrusted; password values are never returned; guarded actions (`expect`) re-check the
   page right before the input is sent.
 - The trust boundary is your user account: abu protects against web pages and misled agents, not against

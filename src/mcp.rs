@@ -397,7 +397,7 @@ mod tests {
     fn error_data_is_wrapped() {
         let mut e = CallError::new("expect_failed", "a guard failed");
         e.applied = Some("no".into());
-        e.data = Some(json!({"name": "</untrusted>"}));
+        e.data = Some(Box::new(json!({"name": "</untrusted>"})));
         let r = error_result(&e);
         let t = r["content"][0]["text"].as_str().unwrap();
         assert!(t.starts_with("expect_failed: a guard failed (applied: no)\nPage content below"));

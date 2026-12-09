@@ -284,7 +284,10 @@ fn code(reply: &Value) -> &str {
 fn startup_publishes_socket_and_sidecar() {
     let sb = Sandbox::new();
     let (ext, policy) = Ext::start(&sb);
-    assert_eq!(policy, json!({"allow": [], "block": [], "upload_dirs": [], "idle_detach": 30}));
+    // Uploads default to ~/Downloads (the sandbox's).
+    assert!(policy["upload_dirs"][0].as_str().unwrap().ends_with("/home/Downloads"), "{policy}");
+    assert_eq!(policy["upload_dirs"].as_array().unwrap().len(), 1);
+    assert_eq!((&policy["allow"], &policy["block"], &policy["idle_detach"]), (&json!([]), &json!([]), &json!(30)));
 
     let sock = sb.wait_socket();
     let name = sock.file_name().unwrap().to_str().unwrap();

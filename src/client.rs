@@ -36,8 +36,8 @@ pub struct CallError {
     pub code: String,
     pub message: String,
     pub applied: Option<String>,
-    /// Page-derived details; front ends must treat them as untrusted.
-    pub data: Option<Value>,
+    /// Page-derived details; front ends must treat them as untrusted. Boxed to keep `Result`s small.
+    pub data: Option<Box<Value>>,
 }
 
 impl CallError {
@@ -225,7 +225,7 @@ impl Conn {
                         code: e["code"].as_str().unwrap_or("internal").into(),
                         message: e["message"].as_str().unwrap_or("").into(),
                         applied: e["applied"].as_str().map(Into::into),
-                        data: e.get("data").cloned(),
+                        data: e.get("data").cloned().map(Box::new),
                     });
                 }
                 return Ok(msg["result"].clone());

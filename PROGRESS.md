@@ -206,6 +206,28 @@ Checked each claim; fixed what was abu's.
   the build into the manifest's `version_name`, and `abu doctor` flags a profile running another build.
 Tests: 5 new e2e tests (all 5 fail on the previous extension), 1 new Rust test.
 
+### Setup screen, agents and uploads (2026-12-09)
+Asked for: upload settings with full access, agent (MCP) setup and a cleaner setup in the TUI, showing only
+what this machine has, and every step doable by an agent as well as by hand.
+- Uploads default to `~/Downloads` (owner's answer). The setup screen and `abu setup uploads off|downloads|full`
+  write `upload_dirs` in place, keeping comments and other keys. The host rereads it on each upload.
+- Agents: Claude Code (through its CLI), Codex, Gemini CLI, Cursor, OpenCode, Windsurf and VS Code, listed
+  only when installed. Enter or `abu setup agent <name>` adds abu; x or `--remove` takes it out. A settings
+  file abu can't parse (JSON with comments) is never rewritten: the screen shows the entry to add by hand.
+- Browsers are listed only when installed (or already set up). One "next step" model drives Enter, `abu setup
+  <browser>` and `abu doctor --json`: register, load, turn on, reload, file access.
+- Browsers ignore chrome:// addresses given on the command line (tested: a New Tab opens instead). So abu
+  opens a local guide page (`~/.local/share/abu/setup.html`) in the right profile and copies the address to
+  paste. Checked with a fake browser on PATH: the profile flag, the URL and the clipboard.
+- serde_json `preserve_order` (to keep agents' settings in order) grew `Value`; `CallError.data` is boxed so
+  results stay small.
+- Mistake during testing: one shell command lost its sandbox variables and ran `abu setup chromium` against the
+  real home. It wrote the Chromium host entry (deleted again) and opened the owner's Chromium on a New Tab.
+  Later headed tests opened several visible windows. Since then the open path is tested with a fake browser,
+  and the guide page only headless.
+Tests: 77 Rust (new: config setter, agents add and remove, TUI screens at 80x24 and 60x20, worst-case data,
+guide page escaping); 47 headless e2e pass (the 2 headed ones not run).
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

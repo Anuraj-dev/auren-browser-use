@@ -216,8 +216,9 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
   look-alike tags in the text first (as Auren does). The Python client leaves wrapping to Auren.
 - **No secrets back.** A password field's value is never returned (snapshots show `[password]`, `type`
   returns only the check).
-- **Uploads** only from folders in `config.toml` `upload_dirs` (default: none, so uploads are off until the
-  user names a folder), after resolving symlinks.
+- **Uploads** only from folders in `config.toml` `upload_dirs` (default `~/Downloads`; the setup screen and
+  `abu setup uploads` switch between off, Downloads and full access), after resolving symlinks. The host
+  rereads the file on each upload, so a change applies without restarting the browser.
 - **Narrow agent surface.** `page.eval`, coordinate clicks and `strategy: "script"` exist for trusted code
   (Auren's own checks). `abu mcp` doesn't offer them; coordinate clicks and drops only when config.toml
   says `mcp_coordinates = true` (for canvases), and still only in frames the site lists allow.

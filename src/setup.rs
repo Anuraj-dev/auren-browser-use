@@ -96,7 +96,11 @@ pub struct Scan {
     pub browsers: Vec<BrowserState>,
     pub ext_dir: PathBuf,
     pub config_path: PathBuf,
-    pub uploads_on: bool,
+    /// What uploads are set to (`None` while config.toml is broken), and `upload_dirs` as written.
+    pub uploads: Option<crate::config::Uploads>,
+    pub upload_dirs: Vec<String>,
+    /// The installed agents and whether abu is in their MCP settings.
+    pub agents: Vec<crate::agents::Agent>,
     /// Why config.toml didn't load.
     pub config_error: Option<String>,
     /// Why abu couldn't find its own path.
@@ -211,8 +215,13 @@ pub fn scan() -> Scan {
         let unsupported = unsupported_reason(k, found.as_ref().map(|f| f.1.as_path()), &identity::home(), Path::new("/"));
         let command = found.map(|f| f.0);
         let default = identity::default_user_data_dir(k);
+        // Listed when it's installed, or when its folder shows abu was set up in it (a browser started
+        // some other way than PATH); a folder a removed browser left behind is not.
         if command.is_some() || unsupported.is_some() || default.is_dir() {
-            browsers.push(inspect(k, command.clone(), unsupported.clone(), default.clone(), &me, &ext_dir, &live));
+            let b = inspect(k, command.clone(), unsupported.clone(), default.clone(), &me, &ext_dir, &live);
+            if command.is_some() || unsupported.is_some() || b.manifest != Manifest::Missing || b.profiles.iter().any(|p| p.connected || p.ext != Ext::Missing) {
+                browsers.push(b);
+            }
         }
         for dir in custom_dirs(&live, k, &default) {
             let mut b = inspect(k, command.clone(), unsupported.clone(), dir, &me, &ext_dir, &live);
@@ -221,11 +230,12 @@ pub fn scan() -> Scan {
         }
     }
     let config_path = crate::config::path();
-    let (uploads_on, config_error) = match crate::config::load() {
-        Ok(c) => (!c.upload_dirs.is_empty(), None),
-        Err(e) => (false, Some(e)),
+    let (uploads, upload_dirs, config_error) = match crate::config::load().and_then(|_| crate::config::written()) {
+        Ok(c) => (Some(crate::config::Uploads::of(&c.upload_dirs)), c.upload_dirs, None),
+        Err(e) => (None, vec![], Some(e)),
     };
-    Scan { browsers, ext_dir, config_path, uploads_on, config_error, binary_error }
+    let agents = crate::agents::scan(&identity::home(), &path, &me);
+    Scan { browsers, ext_dir, config_path, uploads, upload_dirs, agents, config_error, binary_error }
 }
 
 /// Folders of live connections of `kind` that aren't its default one (the browser was started with --user-data-dir).
@@ -240,7 +250,7 @@ fn custom_dirs(live: &[Live], kind: &Kind, default: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn on_path(cmd: &str, path: &OsStr) -> Option<PathBuf> {
+pub(crate) fn on_path(cmd: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|d| d.join(cmd))
         .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
@@ -471,32 +481,170 @@ pub fn unpack(dir: &Path) -> io::Result<bool> {
     Ok(changed)
 }
 
-/// After new extension files were unpacked, a browser that already runs the extension keeps the old ones
-/// until it's reloaded.
-pub fn reload_hint(changed: bool, browsers: &[&BrowserState]) -> Option<String> {
-    if !changed {
-        return None;
-    }
-    let loaded: Vec<String> = browsers
-        .iter()
-        .filter_map(|b| {
-            let names: Vec<&str> = b.profiles.iter().filter(|p| p.ext == (Ext::On { ours: true })).map(|p| &*p.profile.name).collect();
-            (!names.is_empty()).then(|| format!("{} ({})", b.title(), names.join(", ")))
-        })
-        .collect();
-    (!loaded.is_empty()).then(|| {
-        format!("The extension files changed. In chrome://extensions, click Reload on Auren Browser Use in each profile that has it loaded: {}.", loaded.join("; "))
-    })
-}
-
-/// The same four steps in every browser.
+/// How to load abu in a profile: the same in every browser.
 pub fn load_steps(dir: &Path) -> Vec<String> {
     vec![
-        "Open chrome://extensions (type it in the address bar).".into(),
-        "Turn on Developer mode, top right.".into(),
-        format!("Choose Load unpacked and pick this folder: {}", tilde(dir)),
-        "Open Details for Auren Browser Use and turn on Allow access to file URLs. Uploads need it.".into(),
+        "Paste chrome://extensions into the address bar.".into(),
+        "Turn on Developer mode (top right).".into(),
+        format!("Choose Load unpacked and pick {} (the guide has a Copy button for it).", tilde(dir)),
     ]
+}
+
+/// The page that walks the user through a step in the browser. Browsers don't open chrome:// addresses
+/// given on the command line, so abu opens this local page there and puts the address on the clipboard.
+const GUIDE: &str = include_str!("guide.html");
+
+/// Which part of the guide to show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Guide {
+    Load,
+    TurnOn,
+    Reload,
+    FileAccess,
+}
+
+impl Guide {
+    fn anchor(self) -> &'static str {
+        match self {
+            Guide::Load => "load",
+            Guide::TurnOn => "turnon",
+            Guide::Reload => "reload",
+            Guide::FileAccess => "files",
+        }
+    }
+
+    /// The address the user pastes for this step.
+    pub fn page(self) -> String {
+        if self == Guide::FileAccess { format!("chrome://extensions/?id={EXTENSION_ID}") } else { "chrome://extensions".into() }
+    }
+}
+
+/// Writes the guide next to the extension folder; its file URL.
+fn write_guide(ext_dir: &Path) -> io::Result<String> {
+    let dir = serde_json::to_string(&ext_dir.to_string_lossy()).unwrap().replace("</", "<\\/");
+    let html = GUIDE.replace("{{ID}}", EXTENSION_ID).replace("{{DIR}}", &dir);
+    let path = ext_dir.parent().ok_or_else(|| io::Error::other("the extension folder has no parent"))?.join("setup.html");
+    write_atomic(&path, html.as_bytes())?;
+    let enc: String = path
+        .to_string_lossy()
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    Ok(format!("file://{enc}"))
+}
+
+/// The one thing to do next for a browser. The setup screen's Enter and `abu setup <browser>` both do it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Next {
+    /// Nothing: it's connected, or ready for when it starts.
+    Done,
+    /// Sandboxed build: abu can't work with it.
+    Unsupported,
+    /// Write the host entry so the browser can start abu.
+    Register,
+    /// It has no profile yet: start it (on its extensions page, to load the extension right away).
+    Start,
+    /// The host entry starts another program: replace it, once the user says so.
+    Replace,
+    /// Load the extension in this profile (index into `profiles`).
+    Load(usize),
+    /// The extension is turned off in this profile.
+    TurnOn(usize),
+    /// The profile runs an older build: click Reload.
+    Reload(usize),
+    /// Connected, but "Allow access to file URLs" is off: uploads need it.
+    FileAccess(usize),
+}
+
+impl BrowserState {
+    /// The next step. `after`: the profile the last Load was for, so Enter again moves on to the next one.
+    pub fn next(&self, after: Option<usize>) -> Next {
+        if self.unsupported.is_some() {
+            return Next::Unsupported;
+        }
+        match self.manifest {
+            Manifest::Ok => {}
+            Manifest::Missing | Manifest::Outdated => return Next::Register,
+            Manifest::Elsewhere(_) | Manifest::Unreadable(_) => return Next::Replace,
+        }
+        if self.profiles.is_empty() {
+            return Next::Start;
+        }
+        let find = |f: &dyn Fn(&ProfileState) -> bool| -> Option<usize> {
+            let n = self.profiles.len();
+            let start = after.map_or(0, |a| a + 1);
+            (0..n).map(|i| (start + i) % n).find(|&i| f(&self.profiles[i]))
+        };
+        // A connected profile that needs something first, then the rest; loading comes before turning on.
+        if let Some(i) = find(&|p| p.outdated) {
+            return Next::Reload(i);
+        }
+        if let Some(i) = find(&|p| p.connected && p.file_access == Some(false)) {
+            return Next::FileAccess(i);
+        }
+        if self.connected() == 0 {
+            if let Some(i) = find(&|p| p.ext == Ext::Missing) {
+                return Next::Load(i);
+            }
+            if let Some(i) = find(&|p| p.ext == Ext::Disabled) {
+                return Next::TurnOn(i);
+            }
+        }
+        Next::Done
+    }
+
+    /// Opens the guide for `step` in one profile (`None`: the browser's default), with the address to paste
+    /// on the clipboard. Starts the browser if it isn't running; a running one opens a window in that profile.
+    /// True if the clipboard was set.
+    pub fn open_guide(&self, profile: Option<usize>, step: Guide, ext_dir: &Path) -> Result<bool, String> {
+        let cmd = self.command.as_ref().ok_or_else(|| format!("abu can't find the command that starts {}", self.name()))?;
+        let url = write_guide(ext_dir).map_err(|e| format!("can't write the setup guide: {e}"))? + "#" + step.anchor();
+        let mut c = std::process::Command::new(cmd);
+        if self.custom {
+            c.arg(format!("--user-data-dir={}", self.user_data_dir.display()));
+        }
+        if let Some(i) = profile {
+            c.arg(format!("--profile-directory={}", self.profiles.get(i).ok_or("no such profile")?.profile.dir));
+        }
+        c.arg(url);
+        spawn_detached(&mut c).map_err(|e| format!("can't start {cmd}: {e}"))?;
+        Ok(copy(&step.page()))
+    }
+}
+
+fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = c
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Puts `text` on the clipboard (wl-copy, xclip or xsel, whichever there is). False if none worked.
+pub fn copy(text: &str) -> bool {
+    use std::io::Write;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let tools: [(&str, &[&str], bool); 3] =
+        [("wl-copy", &[], wayland), ("xclip", &["-selection", "clipboard"], true), ("xsel", &["--clipboard", "--input"], true)];
+    tools.iter().filter(|(t, _, ok)| *ok && on_path(t, &path).is_some()).any(|(t, args, _)| {
+        let child = std::process::Command::new(t)
+            .args(*args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        child.is_ok_and(|mut c| {
+            let wrote = c.stdin.take().is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok());
+            wrote && c.wait().is_ok_and(|s| s.success())
+        })
+    })
 }
 
 // ---- what's wrong, and what to do ----
@@ -527,7 +675,7 @@ impl BrowserState {
             add(Level::Info, why.clone(), String::new());
             return out;
         }
-        let register = format!("Press r, or run: abu setup {}", self.kind.key);
+        let register = format!("Run: abu setup {}", self.kind.key);
         match &self.manifest {
             Manifest::Ok => {}
             Manifest::Missing => add(Level::Action, format!("Not registered: {name} can't start abu yet"), register),
@@ -535,12 +683,12 @@ impl BrowserState {
             Manifest::Elsewhere(p) => add(
                 Level::Error,
                 format!("{name} starts another program for abu: {p}"),
-                format!("Press r, then y, to replace it, or run: abu setup {} --force", self.kind.key),
+                format!("Run: abu setup {} --force (it replaces the entry)", self.kind.key),
             ),
             Manifest::Unreadable(e) => add(
                 Level::Error,
                 format!("The host entry {} isn't usable: {e}", tilde(&self.manifest_path)),
-                format!("Press r, then y, to write a fresh one, or run: abu setup {} --force", self.kind.key),
+                format!("Run: abu setup {} --force (it writes a fresh one)", self.kind.key),
             ),
         }
         let total = self.profiles.len();
@@ -556,7 +704,7 @@ impl BrowserState {
             add(
                 Level::Action,
                 format!("Extension not loaded in {}", which(n, p)),
-                format!("Press e for the steps, or run: abu setup {}", self.kind.key),
+                format!("Run: abu setup {}", self.kind.key),
             );
         }
         if let Some((n, p)) = pick(&|p| p.ext == Ext::Disabled) {
@@ -621,12 +769,6 @@ impl Scan {
                 text: format!("Config problem: {e}"),
                 fix: "Fix that file. abu won't start in any browser while it is broken.".into(),
             });
-        } else if !self.uploads_on {
-            out.push(Problem {
-                level: Level::Info,
-                text: "Uploads are off".into(),
-                fix: format!("To let agents upload files, list folders in upload_dirs in {}.", tilde(&self.config_path)),
-            });
         }
         out
     }
@@ -649,6 +791,18 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn guide_page_names_the_folder_safely() {
+        let d = tmp("guide").join("my data</script>");
+        std::fs::create_dir_all(&d).unwrap();
+        let url = write_guide(&d.join("extension")).unwrap();
+        assert!(url.starts_with("file:///") && url.ends_with("/my%20data%3C/script%3E/setup.html"), "{url}");
+        let html = std::fs::read_to_string(d.join("setup.html")).unwrap();
+        assert!(!html.contains("{{") && html.contains(EXTENSION_ID));
+        assert!(html.contains(r#"my data<\/script>/extension""#), "the path stays inside its string");
+        assert_eq!(html.matches("</script>").count(), 1);
     }
 
     #[test]
@@ -796,26 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn reload_hint_names_profiles_that_run_the_old_files() {
-        let d = tmp("reload");
-        let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
-        let state = |ext_state| BrowserState {
-            profiles: vec![
-                ProfileState { profile: Profile { dir: "Default".into(), name: "Personal".into(), email: String::new() }, ext: ext_state, connected: false, file_access: None, outdated: false },
-                ProfileState { profile: Profile { dir: "P2".into(), name: "Work".into(), email: String::new() }, ext: Ext::Missing, connected: false, file_access: None, outdated: false },
-            ],
-            ..inspect(brave(), None, None, udd.clone(), &me, &ext, &[])
-        };
-        let loaded = state(Ext::On { ours: true });
-        let hint = reload_hint(true, &[&loaded]).unwrap();
-        assert!(hint.contains("Reload") && hint.contains("chrome://extensions") && hint.contains("Brave (Personal)"), "{hint}");
-        assert!(!hint.contains("Work"));
-        assert!(reload_hint(false, &[&loaded]).is_none());
-        assert!(reload_hint(true, &[&state(Ext::Missing)]).is_none());
-        assert!(reload_hint(true, &[&state(Ext::On { ours: false })]).is_none());
-    }
-
-    #[test]
     fn an_older_extension_build_is_flagged() {
         let d = tmp("outdated");
         let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
@@ -833,8 +967,8 @@ mod tests {
         let d = tmp("general");
         let (me, ext) = (d.join("abu"), d.join("ext"));
         let b = inspect(brave(), None, None, d.join("brave"), &me, &ext, &[]);
-        let mut scan = Scan { browsers: vec![b], ext_dir: ext, config_path: d.join("config.toml"), uploads_on: false, config_error: None, binary_error: None };
-        assert_eq!(scan.general_problems()[0].text, "Uploads are off");
+        let mut scan = Scan { browsers: vec![b], ext_dir: ext, config_path: d.join("config.toml"), uploads: None, upload_dirs: vec![], agents: vec![], config_error: None, binary_error: None };
+        assert!(scan.general_problems().is_empty());
         scan.config_error = Some(format!("{}: unknown field `blok`", scan.config_path.display()));
         let p = scan.general_problems();
         assert_eq!(p.len(), 1);

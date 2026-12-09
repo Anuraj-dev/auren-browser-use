@@ -55,23 +55,25 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
    ```sh
    cargo install --path .         # ~/.cargo/bin/abu; make sure it's on PATH
    ```
-2. **Register it with your browsers.** Run `abu` for the TUI, which shows each browser, profile and what's
-   missing. Or use the command line:
+2. **Set up.** Run `abu` for the setup screen: it lists your installed browsers, the agents on this machine
+   and the upload setting, and Enter does each row's next step. Or let an agent run it from
+   `abu doctor --json`; every step is a command:
    ```sh
-   abu setup brave                # or chromium, chrome, edge, vivaldi, helium; no argument means all installed
+   abu setup brave                # register, unpack, open a setup page in the profile that needs the extension
+   abu setup agent claude         # or codex, gemini, cursor, opencode, windsurf, vscode, all; --remove takes it out
+   abu setup uploads downloads    # off | downloads (default) | full
    ```
-   This writes the native messaging manifest and unpacks the extension to `~/.local/share/abu/extension`.
    Flatpak and Snap builds can't start a native host and are reported as unsupported.
-3. **Load the extension once in each profile** you want agents to use:
-   1. Open `chrome://extensions` and turn on **Developer mode**.
-   2. Choose **Load unpacked** and pick `~/.local/share/abu/extension`.
-   3. Only if agents should upload files: in the extension's **Details**, turn on **Allow access to file URLs**.
-4. **Optional: write `~/.config/abu/config.toml`.** Without it, every site is allowed, uploads are off and the
-   debugger detaches after 30 idle seconds.
+3. **Load the extension once in each profile** you want agents to use. Only you can: the setup page abu opens
+   walks through it (`chrome://extensions` is on the clipboard; browsers don't open it from the command line):
+   Developer mode, then **Load unpacked** on `~/.local/share/abu/extension`. Uploads also need **Allow access
+   to file URLs** in the extension's details.
+4. **Optional: `~/.config/abu/config.toml`.** Without it, every site is allowed, uploads come from
+   `~/Downloads` and the debugger detaches after 30 idle seconds.
    ```toml
    block = ["bank.example.com", "*.internal.example"]   # never acted on; wins over allow
    # allow = ["github.com"]                             # when set, only these
-   upload_dirs = ["~/Downloads"]                       # uploads only from these folders, files you own
+   upload_dirs = ["~/Downloads"]                       # [] is off, ["/"] is full access
    idle_detach = 30
    # mcp_coordinates = true                           # let MCP agents click and drop at points (canvases)
    ```
@@ -81,18 +83,14 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
    abu ls                         # one line per connected profile: key, browser, profile, email
    abu open https://example.com && abu snapshot <tab> -i && abu end-turn
    ```
-6. **Point an agent at it.** For MCP clients:
-   ```json
-   {"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}
-   ```
-   For Auren, follow `docs/auren-migration.md`; that is Phase 2.
-7. **After you upgrade abu,** run `abu setup` again. If the extension changed, it tells you which profiles
-   need **Reload** in `chrome://extensions`.
+6. **Point Auren at it** by following `docs/auren-migration.md`; that is Phase 2.
+7. **After you upgrade abu,** run `abu setup` again (or open `abu`): a profile running an older build shows up
+   as the next step, Reload in `chrome://extensions`.
 
 ## Open questions
 
-1. **Default upload folder.** Uploads are off until `upload_dirs` names a folder. Should Auren's installer set
-   `upload_dirs = ["~/Downloads"]`, or ask?
+1. ~~**Default upload folder.**~~ Answered: `~/Downloads` by default, with Off and Full access one key away in
+   the setup screen.
 2. **Chrome-branded builds** ignore `--load-extension` and need the one-time Load unpacked per profile. Is that
    acceptable, or should Phase 2 publish the extension to the Chrome Web Store, keeping the same pinned ID? An
    enterprise-policy install is the other option.

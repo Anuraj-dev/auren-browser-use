@@ -247,7 +247,9 @@ impl Host {
             return no("bad_request", "params must be an object");
         }
         if method == "files.set" {
-            match upload_paths(&self.policy, &params) {
+            // Read now, not at startup: a change in `abu` setup applies without restarting the browser.
+            let dirs = config::load().map(|c| c.upload_dirs);
+            match dirs.and_then(|d| upload_paths(&d, &params)) {
                 Ok(paths) => params["paths"] = json!(paths),
                 Err(m) => return no("upload_denied", &m),
             }
@@ -290,13 +292,12 @@ impl Host {
     }
 }
 
-/// The files to upload, resolved (symlinks followed) and each inside one of `upload_dirs`.
-fn upload_paths(policy: &Value, params: &Value) -> Result<Vec<String>, String> {
-    let dirs: Vec<&str> = policy["upload_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+/// The files to upload, resolved (symlinks followed) and each inside one of `dirs` (config's `upload_dirs`).
+fn upload_paths(dirs: &[String], params: &Value) -> Result<Vec<String>, String> {
     let paths = params.get("paths").and_then(Value::as_array).filter(|p| !p.is_empty());
     let paths = paths.ok_or("files.set needs paths: a list of files")?;
     if dirs.is_empty() {
-        return Err("uploads are off: name the folders they may come from in upload_dirs (config.toml)".into());
+        return Err("uploads are off: turn them on in `abu` setup (Uploads), or with `abu setup uploads downloads`".into());
     }
     paths
         .iter()

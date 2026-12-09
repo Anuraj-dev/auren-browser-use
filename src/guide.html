@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up abu</title>
+<style>
+  :root { color-scheme: light dark; --ink: #1d1d1f; --soft: #5b5b63; --line: #d9d9de; --well: #f3f3f5; --go: #1f6f43; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #ececef; --soft: #a3a3ad; --line: #3a3a41; --well: #232328; --go: #6fcf97; } }
+  body { margin: 0; font: 16px/1.55 system-ui, sans-serif; color: var(--ink); background: Canvas; }
+  main { max-width: 34rem; margin: 12vh auto 4rem; padding: 0 1.5rem; }
+  h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 .35rem; font-weight: 650; }
+  .lede { color: var(--soft); margin: 0 0 2rem; }
+  ol { list-style: none; counter-reset: s; padding: 0; margin: 0; }
+  li { counter-increment: s; position: relative; padding: 0 0 1.4rem 2.4rem; }
+  li::before { content: counter(s); position: absolute; left: 0; top: .05rem; width: 1.6rem; height: 1.6rem; border-radius: 50%;
+    border: 1px solid var(--line); font-size: .85rem; display: grid; place-items: center; color: var(--soft); }
+  .copy { display: flex; gap: .5rem; margin: .5rem 0 .25rem; }
+  code { font: .9em ui-monospace, monospace; background: var(--well); border-radius: 4px; padding: .1em .35em; }
+  .copy code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: .9rem; line-height: 1.4;
+    border: 1px solid var(--line); border-radius: 6px; padding: .5rem .65rem; }
+  button { font: inherit; font-size: .9rem; padding: .45rem .9rem; border-radius: 6px; border: 1px solid var(--line);
+    background: Canvas; color: var(--ink); cursor: pointer; }
+  button:hover { border-color: var(--soft); }
+  button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+  .hint { color: var(--soft); font-size: .9rem; margin: 0; }
+  .done { border-top: 1px solid var(--line); padding-top: 1.25rem; color: var(--soft); }
+  [hidden] { display: none; }
+</style>
+<main>
+  <section data-step="load">
+    <h1>Connect this profile to abu</h1>
+    <p class="lede">Once per profile. Chrome lets only you load an extension, so these clicks are yours.</p>
+    <ol>
+      <li>Open the extensions page.
+        <div class="copy"><code data-text="page"></code><button data-copy="page">Copy</button></div>
+        <p class="hint">Click the address bar (Ctrl+L), paste and press Enter. abu tried to copy it for you already.</p></li>
+      <li>Turn on <b>Developer mode</b>, top right.</li>
+      <li>Click <b>Load unpacked</b> and choose this folder:
+        <div class="copy"><code data-text="dir"></code><button data-copy="dir">Copy</button></div>
+        <p class="hint">In the folder picker, Ctrl+L, paste, then Open.</p></li>
+    </ol>
+  </section>
+  <section data-step="turnon">
+    <h1>Turn abu back on</h1>
+    <p class="lede">The extension is loaded in this profile but switched off.</p>
+    <ol>
+      <li>Open the extensions page.
+        <div class="copy"><code data-text="page"></code><button data-copy="page">Copy</button></div>
+        <p class="hint">Click the address bar (Ctrl+L), paste and press Enter. abu tried to copy it for you already.</p></li>
+      <li>Switch on <b>Auren Browser Use</b>.</li>
+    </ol>
+  </section>
+  <section data-step="reload">
+    <h1>Update abu in this profile</h1>
+    <p class="lede">This profile still runs an older build of the extension.</p>
+    <ol>
+      <li>Open the extensions page.
+        <div class="copy"><code data-text="page"></code><button data-copy="page">Copy</button></div>
+        <p class="hint">Click the address bar (Ctrl+L), paste and press Enter. abu tried to copy it for you already.</p></li>
+      <li>Click the reload arrow on <b>Auren Browser Use</b>.</li>
+    </ol>
+  </section>
+  <section data-step="files">
+    <h1>Let abu attach files</h1>
+    <p class="lede">Uploads need the extension to read the files you allowed.</p>
+    <ol>
+      <li>Open abu's details page.
+        <div class="copy"><code data-text="details"></code><button data-copy="details">Copy</button></div>
+        <p class="hint">Click the address bar (Ctrl+L), paste and press Enter. abu tried to copy it for you already.</p></li>
+      <li>Turn on <b>Allow access to file URLs</b>.</li>
+    </ol>
+  </section>
+  <p class="done">abu connects within a few seconds, and <code>abu</code> in your terminal shows it. You can close this tab.</p>
+</main>
+<script>
+  const text = { page: "chrome://extensions", details: "chrome://extensions/?id={{ID}}", dir: {{DIR}} };
+  const step = location.hash.slice(1) || "load";
+  for (const s of document.querySelectorAll("[data-step]")) s.hidden = s.dataset.step !== step;
+  for (const c of document.querySelectorAll("[data-text]")) c.textContent = text[c.dataset.text];
+  for (const b of document.querySelectorAll("[data-copy]")) {
+    b.onclick = async () => {
+      const t = text[b.dataset.copy];
+      try { await navigator.clipboard.writeText(t); } catch {
+        const a = Object.assign(document.createElement("textarea"), { value: t });
+        document.body.append(a); a.select(); document.execCommand("copy"); a.remove();
+      }
+      b.textContent = "Copied";
+      setTimeout(() => (b.textContent = "Copy"), 1500);
+    };
+  }
+</script>

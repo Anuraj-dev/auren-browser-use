@@ -379,12 +379,77 @@ mod tests {
     #[test]
     fn observation_text_wins() {
         let r = json!({"check": "differs", "value": "old", "delivered": false, "observation": {"kind": "diff", "revision": 3, "settled": true, "text": "@@ x"}});
-        assert_eq!(render("input.type", &r), "check: differs\ndelivered: false\nvalue: old\nobservation: diff, revision 3, settled true\n@@ x");
+        assert_eq!(render("input.type", &r), "check: differs\nvalue: old\ndelivered: false\nobservation: diff, revision 3, settled true\n@@ x");
     }
 }
 
 /// `abu setup [browser]`: unpack the extension, register the host, and say how to load the extension.
-pub fn setup(browser: Option<&str>, force: bool) -> Result<(), String> {
+/// What `abu setup` sets up besides browsers.
+#[derive(Subcommand)]
+pub enum SetupWhat {
+    /// Add abu to an agent's MCP settings: claude, codex, gemini, cursor, opencode, windsurf, vscode, or all
+    Agent {
+        name: String,
+        /// Take abu out instead
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Which files agents may upload: off, downloads (~/Downloads), or full (any file you can read)
+    Uploads { mode: String },
+}
+
+pub fn setup_what(w: SetupWhat) -> Result<(), String> {
+    match w {
+        SetupWhat::Uploads { mode } => {
+            let u = crate::config::Uploads::parse(&mode).ok_or_else(|| format!("uploads can be off, downloads or full, not {mode:?}"))?;
+            crate::config::set_uploads(u)?;
+            println!("Uploads: {}. Saved to {}; it applies to the next upload.", u.label(), setup::tilde(&crate::config::path()));
+            Ok(())
+        }
+        SetupWhat::Agent { name, remove } => {
+            let me = setup::this_binary().map_err(|e| format!("{e}: run abu from its installed path"))?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let found = crate::agents::scan(&crate::identity::home(), &path, &me);
+            let chosen: Vec<_> = if name == "all" {
+                found.iter().collect()
+            } else {
+                let k = crate::agents::kind(&name).ok_or_else(|| {
+                    let known: Vec<&str> = crate::agents::KINDS.iter().map(|k| k.key).collect();
+                    format!("unknown agent {name:?} (known: {}, or all)", known.join(", "))
+                })?;
+                let a: Vec<_> = found.iter().filter(|a| a.kind == k).collect();
+                if a.is_empty() {
+                    return Err(format!("{} isn't installed here", k.name));
+                }
+                a
+            };
+            if chosen.is_empty() {
+                return Err("no agent found: install one (Claude Code, Codex, Gemini CLI, Cursor, OpenCode, Windsurf or VS Code), or add abu by hand: command `abu`, args [\"mcp\"]".into());
+            }
+            let mut failed = false;
+            for a in chosen {
+                use crate::agents::State;
+                let r = match (&a.state, remove) {
+                    (State::Unreadable(e), _) => Err(format!("can't read {}: {e}. Add this by hand:\n{}", setup::tilde(&a.file), crate::agents::snippet(a, &me))),
+                    (State::Added, false) => Ok("already added".to_owned()),
+                    (State::NotAdded, true) => Ok("wasn't added".to_owned()),
+                    (_, false) => crate::agents::add(a, &me).map(|()| format!("added to {}; new sessions can use your browser", setup::tilde(&a.file))),
+                    (_, true) => crate::agents::remove(a).map(|()| format!("taken out of {}", setup::tilde(&a.file))),
+                };
+                match r {
+                    Ok(m) => println!("{}: {m}", a.name()),
+                    Err(e) => {
+                        failed = true;
+                        println!("{}: {e}", a.name());
+                    }
+                }
+            }
+            if failed { Err("some agents were not set up".into()) } else { Ok(()) }
+        }
+    }
+}
+
+pub fn setup(browser: Option<&str>, force: bool, open: bool) -> Result<(), String> {
     let scan = setup::scan();
     let me = setup::this_binary().map_err(|e| format!("{e}: run abu from its installed path"))?;
     let chosen: Vec<&setup::BrowserState> = match browser {
@@ -395,7 +460,7 @@ pub fn setup(browser: Option<&str>, force: bool) -> Result<(), String> {
             })?;
             let found: Vec<_> = scan.browsers.iter().filter(|b| b.kind == k).collect();
             if found.is_empty() {
-                return Err(format!("{} isn't installed: no {} on PATH and no {}", k.name, k.commands[0], setup::tilde(&crate::identity::default_user_data_dir(k))));
+                return Err(format!("{} isn't installed: no {} on PATH", k.name, k.commands[0]));
             }
             found
         }
@@ -406,40 +471,69 @@ pub fn setup(browser: Option<&str>, force: bool) -> Result<(), String> {
     };
     let changed = setup::unpack(&scan.ext_dir).map_err(|e| format!("can't unpack the extension: {e}"))?;
     println!("Extension {} {}", if changed { "unpacked to" } else { "already up to date in" }, setup::tilde(&scan.ext_dir));
-    if let Some(hint) = setup::reload_hint(changed, &chosen) {
-        println!("{hint}");
-    }
-    let (mut failed, mut load) = (false, vec![]);
+    // Opening pages is for one named browser (or the only one): `abu setup` alone shouldn't start them all.
+    let open = open && (browser.is_some() || chosen.len() == 1);
+    let mut failed = false;
     for b in chosen {
+        let name = b.title();
         if let Some(why) = &b.unsupported {
-            println!("{}: skipped. {why}", b.title());
+            println!("{name}: skipped. {why}");
             continue;
         }
         match setup::register(&b.manifest_path, &me, force) {
-            Ok(()) => println!("{}: registered, wrote {}", b.title(), setup::tilde(&b.manifest_path)),
+            Ok(()) => println!("{name}: can start abu (wrote {})", setup::tilde(&b.manifest_path)),
             Err(e) => {
                 failed = true;
                 let hint = if matches!(e, setup::RegisterError::Foreign(_)) { format!(" Run `abu setup {} --force` to replace it.", b.kind.key) } else { String::new() };
-                println!("{}: not registered, {e}.{hint}", b.title());
+                println!("{name}: not registered, {e}.{hint}");
                 continue;
             }
         }
-        if b.profiles.is_empty() || b.profiles.iter().any(|p| !matches!(p.ext, setup::Ext::On { .. })) {
-            load.push(b.title());
+        let mut b = b.clone();
+        b.manifest = setup::Manifest::Ok;
+        let pick = |i: usize| (Some(i), b.profiles[i].profile.name.clone());
+        let ((at, pname), guide, what, steps): ((Option<usize>, String), setup::Guide, &str, Vec<String>) = match b.next(None) {
+            setup::Next::Load(i) => (pick(i), setup::Guide::Load, "load the extension", setup::load_steps(&scan.ext_dir)),
+            setup::Next::Start => ((None, String::new()), setup::Guide::Load, "load the extension", setup::load_steps(&scan.ext_dir)),
+            setup::Next::TurnOn(i) => (pick(i), setup::Guide::TurnOn, "turn the extension on", vec!["Open chrome://extensions.".into(), "Switch on Auren Browser Use.".into()]),
+            setup::Next::Reload(i) => (pick(i), setup::Guide::Reload, "update the extension", vec!["Open chrome://extensions.".into(), "Click Reload on Auren Browser Use.".into()]),
+            setup::Next::FileAccess(i) => (pick(i), setup::Guide::FileAccess, "allow file access (uploads need it)", vec![format!("Open {}.", setup::Guide::FileAccess.page()), "Turn on Allow access to file URLs.".into()]),
+            _ if b.connected() > 0 => {
+                println!("{name}: connected");
+                continue;
+            }
+            _ => {
+                println!("{name}: ready; start it and agents can use it");
+                continue;
+            }
+        };
+        let in_profile = if pname.is_empty() { name.clone() } else { format!("{name} ({pname})") };
+        println!("\nNext, by the user in {in_profile}: {what}.");
+        if open {
+            match b.open_guide(at, guide, &scan.ext_dir) {
+                Ok(copied) => println!(
+                    "Opened a setup page there that walks through it{}.",
+                    if copied { format!("; {} is on the clipboard", guide.page()) } else { String::new() }
+                ),
+                Err(e) => println!("Couldn't open a setup page ({e}). The steps:"),
+            }
         }
-    }
-    if !load.is_empty() {
-        println!("\nLoad the extension in {} (once per profile):", load.join(", "));
-        for (i, s) in setup::load_steps(&scan.ext_dir).iter().enumerate() {
+        for (i, s) in steps.iter().enumerate() {
             println!("  {}. {s}", i + 1);
         }
+        println!("Then `abu doctor` shows it connected.");
     }
     if failed { Err("some browsers were not set up".into()) } else { Ok(()) }
 }
 
-/// `abu doctor`: the status as text. True when a profile is connected and nothing is broken.
-pub fn doctor() -> bool {
+/// `abu doctor`: the status as text (or JSON). True when a profile is connected and nothing is broken.
+pub fn doctor(as_json: bool) -> bool {
     let scan = setup::scan();
+    let ok = scan.healthy();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&doctor_json(&scan)).unwrap());
+        return ok;
+    }
     if scan.browsers.is_empty() {
         println!("No Chromium browser found. Install Brave, Chrome, Chromium, Edge, Vivaldi or Helium, then run `abu setup`.");
     }
@@ -453,10 +547,83 @@ pub fn doctor() -> bool {
         }
         print_problems(&b.problems(&scan.ext_dir));
     }
+    for a in &scan.agents {
+        println!("{}  {}", a.name(), a.state.label().to_lowercase());
+        println!("  Settings     {}", setup::tilde(&a.file));
+        if a.state != crate::agents::State::Added {
+            println!("  [to do] Run: abu setup agent {}", a.kind.key);
+        }
+    }
+    if let Some(u) = scan.uploads {
+        println!("Uploads  {}", u.label());
+        if u == crate::config::Uploads::Custom {
+            println!("  Folders      {}", scan.upload_dirs.join(", "));
+        }
+    }
     print_problems(&scan.general_problems());
-    let ok = scan.healthy();
     println!("\n{}", if ok { format!("{} connected.", match scan.connected() { 1 => "1 profile".into(), n => format!("{n} profiles") }) } else { "Not ready: no profile is connected, or something above is an error.".into() });
     ok
+}
+
+/// The whole setup state for an agent to read: what's there, and each next step with who does it.
+fn doctor_json(scan: &setup::Scan) -> Value {
+    use setup::{Ext, Next};
+    let browsers: Vec<Value> = scan
+        .browsers
+        .iter()
+        .map(|b| {
+            let profile = |i: usize| b.profiles[i].profile.name.clone();
+            let next = match b.next(None) {
+                Next::Done => Value::Null,
+                Next::Unsupported => json!({"step": "unsupported", "by": "nobody"}),
+                Next::Register => json!({"step": "register", "by": "agent", "run": format!("abu setup {}", b.kind.key)}),
+                Next::Start => json!({"step": "load_extension", "by": "user", "run": format!("abu setup {}", b.kind.key), "user_steps": setup::load_steps(&scan.ext_dir),
+                    "note": "`run` starts the browser on a setup page and copies chrome://extensions; only the user can load an unpacked extension"}),
+                Next::Replace => json!({"step": "replace_host_entry", "by": "agent", "run": format!("abu setup {} --force", b.kind.key), "ask_user_first": true}),
+                Next::Load(i) => json!({"step": "load_extension", "profile": profile(i), "by": "user", "run": format!("abu setup {}", b.kind.key),
+                    "user_steps": setup::load_steps(&scan.ext_dir), "note": "`run` opens a setup page in that profile and copies chrome://extensions; only the user can load an unpacked extension"}),
+                Next::TurnOn(i) => json!({"step": "turn_on_extension", "profile": profile(i), "by": "user", "run": format!("abu setup {}", b.kind.key)}),
+                Next::Reload(i) => json!({"step": "reload_extension", "profile": profile(i), "by": "user", "run": format!("abu setup {}", b.kind.key)}),
+                Next::FileAccess(i) => json!({"step": "allow_file_access", "profile": profile(i), "by": "user", "run": format!("abu setup {}", b.kind.key)}),
+            };
+            json!({
+                "key": b.kind.key,
+                "name": b.title(),
+                "status": b.status(&scan.ext_dir).label(),
+                "host_entry": b.manifest.label(),
+                "profiles": b.profiles.iter().map(|p| json!({
+                    "name": p.profile.name,
+                    "extension": match p.ext { Ext::Missing => "not_loaded", Ext::Disabled => "turned_off", Ext::On { ours: true } => "loaded", Ext::On { ours: false } => "loaded_from_another_folder" },
+                    "connected": p.connected,
+                    "file_access": p.file_access,
+                    "older_build": p.outdated,
+                })).collect::<Vec<_>>(),
+                "next": next,
+            })
+        })
+        .collect();
+    let agents: Vec<Value> = scan
+        .agents
+        .iter()
+        .map(|a| {
+            use crate::agents::State;
+            let (state, run) = match &a.state {
+                State::Added => ("added", None),
+                State::NotAdded => ("not_added", Some(format!("abu setup agent {}", a.kind.key))),
+                State::Elsewhere(_) => ("points_elsewhere", Some(format!("abu setup agent {}", a.kind.key))),
+                State::Unreadable(_) => ("unreadable", None),
+            };
+            json!({"key": a.kind.key, "name": a.name(), "settings": a.file, "state": state, "run": run})
+        })
+        .collect();
+    json!({
+        "ready": scan.healthy(),
+        "extension_folder": scan.ext_dir,
+        "browsers": browsers,
+        "agents": agents,
+        "uploads": scan.uploads.map(|u| json!({"mode": u.key(), "folders": scan.upload_dirs, "change": "abu setup uploads off|downloads|full"})),
+        "problems": scan.general_problems().iter().map(|p| json!({"text": p.text, "fix": p.fix})).collect::<Vec<_>>(),
+    })
 }
 
 fn print_problems(problems: &[setup::Problem]) {

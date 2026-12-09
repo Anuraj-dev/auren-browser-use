@@ -1,3 +1,4 @@
+mod agents;
 mod cli;
 mod client;
 mod config;
@@ -26,16 +27,27 @@ enum Command {
     Host,
     /// MCP server on stdio, for agents.
     Mcp,
-    /// Let browsers start abu and unpack the extension to load into them.
+    /// Set abu up: a browser (`abu setup brave`), an agent (`abu setup agent claude`), or uploads.
+    #[command(args_conflicts_with_subcommands = true)]
     Setup {
-        /// Browser to set up (default: every installed one)
+        #[command(subcommand)]
+        what: Option<cli::SetupWhat>,
+        /// Browser to set up (default: every installed one). Opens its extensions page where the extension
+        /// still needs loading.
         browser: Option<String>,
         /// Replace a host entry that starts another program
         #[arg(long)]
         force: bool,
+        /// Don't open the browser's extensions page
+        #[arg(long)]
+        no_open: bool,
     },
-    /// Check the setup: browsers, profiles, and what's missing.
-    Doctor,
+    /// Check the setup: browsers, profiles, agents, uploads, and what's missing.
+    Doctor {
+        /// The state as JSON, for agents
+        #[arg(long)]
+        json: bool,
+    },
     #[command(flatten)]
     Client(cli::Cmd),
 }
@@ -53,8 +65,9 @@ fn main() {
         (Some(Command::Host), _) => host::run().map_err(|e| e.to_string()),
         (Some(Command::Mcp), Some(o)) => mcp::run(&o),
         (Some(Command::Client(cmd)), Some(o)) => cli::run(cmd, &o).map_err(|e| e.with_data()),
-        (Some(Command::Setup { browser, force }), _) => cli::setup(browser.as_deref(), force),
-        (Some(Command::Doctor), _) => std::process::exit(if cli::doctor() { 0 } else { 1 }),
+        (Some(Command::Setup { what: Some(w), .. }), _) => cli::setup_what(w),
+        (Some(Command::Setup { what: None, browser, force, no_open }), _) => cli::setup(browser.as_deref(), force, !no_open),
+        (Some(Command::Doctor { json }), _) => std::process::exit(if cli::doctor(json) { 0 } else { 1 }),
         (None, _) if std::io::stdout().is_terminal() => tui::run().map_err(|e| e.to_string()),
         _ => {
             eprintln!("usage: abu <command> [options]; try `abu ls`, `abu tabs`, `abu mcp`, or `abu --help`");

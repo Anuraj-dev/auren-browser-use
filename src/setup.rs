@@ -61,6 +61,8 @@ pub struct ProfileState {
     pub connected: bool,
     /// "Allow access to file URLs", known only while connected.
     pub file_access: Option<bool>,
+    /// Connected, but running another build of the extension than this abu carries.
+    pub outdated: bool,
 }
 
 impl ProfileState {
@@ -108,6 +110,14 @@ pub struct Live {
     pub user_data_dir: String,
     pub profile_dir: String,
     pub file_access: Option<bool>,
+    /// The extension build it runs, if it said.
+    pub extension: Option<String>,
+}
+
+/// The extension build this abu carries (build.mjs stamps it into the manifest's version_name).
+pub fn extension_build() -> String {
+    let m: Value = serde_json::from_slice(EXTENSION_FILES[0].1).unwrap_or_default();
+    m["version_name"].as_str().or(m["version"].as_str()).unwrap_or_default().to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -245,11 +255,13 @@ fn live_hosts() -> Vec<Live> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let status = Conn::connect_within(&h, "abu-setup", "abu-setup", PROBE_TIMEOUT).and_then(|mut c| c.call("status", json!({})));
-            let _ = tx.send((i, status.ok().and_then(|r| r["file_access"].as_bool())));
+            let status = status.ok();
+            let get = |k: &str| status.as_ref().map(|r| r[k].clone()).unwrap_or_default();
+            let _ = tx.send((i, (get("file_access").as_bool(), get("extension").as_str().map(str::to_owned))));
         });
     }
     drop(tx);
-    let mut access = vec![None; hosts.len()];
+    let mut access = vec![(None, None); hosts.len()];
     let deadline = Instant::now() + PROBE_TIMEOUT;
     while let Ok((i, v)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         access[i] = v;
@@ -257,7 +269,7 @@ fn live_hosts() -> Vec<Live> {
     hosts
         .into_iter()
         .zip(access)
-        .map(|(h, file_access)| Live { browser: h.browser, user_data_dir: h.user_data_dir, profile_dir: h.profile_dir, file_access })
+        .map(|(h, (file_access, extension))| Live { browser: h.browser, user_data_dir: h.user_data_dir, profile_dir: h.profile_dir, file_access, extension })
         .collect()
 }
 
@@ -283,7 +295,8 @@ pub fn inspect(
                 l.browser == kind.key && l.profile_dir == profile.dir && same_dir(Path::new(&l.user_data_dir), &user_data_dir)
             });
             let ext = ext_state(&user_data_dir.join(&profile.dir), ext_dir);
-            ProfileState { profile, ext, connected: hit.is_some(), file_access: hit.and_then(|l| l.file_access) }
+            let outdated = hit.and_then(|l| l.extension.as_deref()).is_some_and(|v| v != extension_build());
+            ProfileState { profile, ext, connected: hit.is_some(), file_access: hit.and_then(|l| l.file_access), outdated }
         })
         .collect();
     BrowserState {
@@ -556,6 +569,13 @@ impl BrowserState {
                 format!("It works, but won't update with abu. To switch, remove it and load {}.", tilde(ext_dir)),
             );
         }
+        if let Some((n, p)) = pick(&|p| p.outdated) {
+            add(
+                Level::Action,
+                format!("Extension older than this abu in {}", which(n, p)),
+                format!("Run abu setup {} (it updates the extension's files), then click Reload on Auren Browser Use in chrome://extensions.", self.kind.key),
+            );
+        }
         if let Some((n, p)) = pick(&|p| p.connected && p.file_access == Some(false)) {
             add(
                 Level::Action,
@@ -781,8 +801,8 @@ mod tests {
         let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
         let state = |ext_state| BrowserState {
             profiles: vec![
-                ProfileState { profile: Profile { dir: "Default".into(), name: "Personal".into(), email: String::new() }, ext: ext_state, connected: false, file_access: None },
-                ProfileState { profile: Profile { dir: "P2".into(), name: "Work".into(), email: String::new() }, ext: Ext::Missing, connected: false, file_access: None },
+                ProfileState { profile: Profile { dir: "Default".into(), name: "Personal".into(), email: String::new() }, ext: ext_state, connected: false, file_access: None, outdated: false },
+                ProfileState { profile: Profile { dir: "P2".into(), name: "Work".into(), email: String::new() }, ext: Ext::Missing, connected: false, file_access: None, outdated: false },
             ],
             ..inspect(brave(), None, None, udd.clone(), &me, &ext, &[])
         };
@@ -793,6 +813,19 @@ mod tests {
         assert!(reload_hint(false, &[&loaded]).is_none());
         assert!(reload_hint(true, &[&state(Ext::Missing)]).is_none());
         assert!(reload_hint(true, &[&state(Ext::On { ours: false })]).is_none());
+    }
+
+    #[test]
+    fn an_older_extension_build_is_flagged() {
+        let d = tmp("outdated");
+        let (udd, me, ext) = (d.join("brave"), d.join("abu"), d.join("ext"));
+        fs::create_dir_all(udd.join("Default")).unwrap();
+        fs::write(udd.join("Local State"), json!({"profile": {"info_cache": {"Default": {"name": "Personal"}}}}).to_string()).unwrap();
+        let live = |v: &str| [Live { browser: "brave".into(), user_data_dir: udd.display().to_string(), profile_dir: "Default".into(), file_access: Some(true), extension: Some(v.into()) }];
+        let flagged = |v: &str| inspect(brave(), None, None, udd.clone(), &me, &ext, &live(v)).problems(&ext).iter().any(|p| p.text.starts_with("Extension older than this abu"));
+        assert!(flagged("0.1.0 build 000000000000"));
+        assert!(!flagged(&extension_build()));
+        assert!(extension_build().contains(" build "), "{}", extension_build());
     }
 
     #[test]
@@ -814,7 +847,7 @@ mod tests {
 
     #[test]
     fn custom_folders_of_running_browsers_are_found() {
-        let live = |dir: &str| Live { browser: "brave".into(), user_data_dir: dir.into(), profile_dir: "Default".into(), file_access: None };
+        let live = |dir: &str| Live { browser: "brave".into(), user_data_dir: dir.into(), profile_dir: "Default".into(), file_access: None, extension: None };
         let default = Path::new("/nonexistent/default/brave");
         let l = [live("/nonexistent/default/brave"), live("/nonexistent/custom"), live("/nonexistent/custom"), live("")];
         assert_eq!(custom_dirs(&l, brave(), default), vec![PathBuf::from("/nonexistent/custom")]);
@@ -877,6 +910,7 @@ mod tests {
             user_data_dir: udd.to_string_lossy().into(),
             profile_dir: "Default".into(),
             file_access: Some(false),
+            extension: None,
         }];
         let b = inspect(brave(), Some("brave".into()), None, udd.clone(), &me, &ext, &live);
         assert_eq!(b.manifest, Manifest::Missing);

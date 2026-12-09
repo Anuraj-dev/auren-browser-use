@@ -7,6 +7,7 @@ import { AbuError, acting, fail } from "./errors";
 import { cdp, chooser, dropChooser, onCdpEvent } from "./debugger";
 import * as el from "./element";
 import { observe, settle, watch, type Watch } from "./observe";
+import { shortUrl, stuck } from "./events";
 
 type P = Record<string, any>;
 
@@ -102,8 +103,8 @@ async function awaitDownload(arm: ReturnType<typeof armDownloads>, page: string)
     first = (await get(first.id)) ?? first;
   }
   const likely = arm.seen.length === 1 && first.referrer === page;
-  const out: Record<string, unknown> = { id: first.id, path: first.filename, state: first.state, attribution: likely ? "likely" : "unknown" };
-  if (!likely) out.candidates = arm.seen.map((d) => ({ id: d.id, url: d.finalUrl || d.url, referrer: d.referrer }));
+  const out: Record<string, unknown> = { id: first.id, path: first.filename, state: first.state, attribution: likely ? "likely" : "unknown", ...stuck(first) };
+  if (!likely) out.candidates = arm.seen.map((d) => ({ id: d.id, url: shortUrl(d.finalUrl || d.url), referrer: shortUrl(d.referrer) }));
   return out;
 }
 

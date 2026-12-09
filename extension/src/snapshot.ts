@@ -40,6 +40,11 @@ const LEAF = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"
 const q = (s: string) => JSON.stringify(s).replace(/[\u0085\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+// Long text is cut, with its length kept: text that grows past the cut still shows up in a diff.
+const textLine = (t: string) => {
+  const f = flat(t);
+  return `- text: ${q(cut(f, 300))}` + (f.length > 300 ? ` (${f.length} characters)` : "");
+};
 
 function shortUrl(url: string, base: string) {
   try {
@@ -163,8 +168,8 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
         const last = lines[lines.length - 1];
         if (last?.textKey === parentKey && last.depth === depth) {
           last.raw += t;
-          last.s = `- text: ${q(cut(flat(last.raw!), 300))}`;
-        } else push({ depth, s: `- text: ${q(cut(flat(t), 300))}`, textKey: parentKey, raw: t });
+          last.s = textLine(last.raw!);
+        } else push({ depth, s: textLine(t), textKey: parentKey, raw: t });
         return;
       }
       const props: Record<string, any> = Object.fromEntries((n.properties ?? []).map((p: any) => [p.name, p.value?.value]));

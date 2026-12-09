@@ -28,7 +28,7 @@ const handlers: Record<string, Handler> = {
   "identity.probe": async (p) => {
     await chrome.storage.local.set({ abuProbe: String(p.nonce) });
     const who = await chrome.identity?.getProfileUserInfo({ accountStatus: "ANY" as chrome.identity.AccountStatus }).catch(() => null);
-    return { version: chrome.runtime.getManifest().version, email: who?.email ?? "" };
+    return { version: build(), email: who?.email ?? "" };
   },
   "policy.set": async (p) => {
     setPolicy({
@@ -41,7 +41,7 @@ const handlers: Record<string, Handler> = {
   },
   ping: async () => ({}),
   status: async () => ({
-    extension: chrome.runtime.getManifest().version,
+    extension: build(),
     file_access: await chrome.extension.isAllowedFileSchemeAccess(),
     attached: debug.attachedTabs(),
     sessions: tabs.allHolds(),
@@ -56,7 +56,15 @@ const handlers: Record<string, Handler> = {
   "tabs.activate": (p, s) => tabs.activate(s, p.tab),
   "downloads.list": (p) => events.list(p.since),
   "dialog.answer": (p, s) => (debug.enterTurn(s, p.tab), page.answer(p.tab, s, p)),
-  "page.navigate": onPage(page.navigate, true),
+  "page.navigate": async (p, s) => {
+    try {
+      return await onPage(page.navigate, true)(p, s);
+    } catch (e) {
+      // Another extension's frame keeps the debugger out and nothing was sent: the tabs API can still navigate.
+      if (e instanceof AbuError && e.code === "extension_frame" && e.applied === undefined) return page.navigateWithoutDebugger(p.tab, s, p);
+      throw e;
+    }
+  },
   "page.snapshot": onPage(page.snapshot),
   "page.inspect": onPage(page.inspect),
   "page.screenshot": onPage(page.screenshot),
@@ -71,6 +79,12 @@ const handlers: Record<string, Handler> = {
   "input.drag": onPage(input.drag, true),
   "files.set": onPage(input.setFiles, true),
 };
+
+/** This build, as the manifest's version_name stamps it (see build.mjs). */
+function build() {
+  const m = chrome.runtime.getManifest();
+  return m.version_name ?? m.version;
+}
 
 const HOST_ONLY = new Set(["identity.probe", "policy.set", "ping"]);
 

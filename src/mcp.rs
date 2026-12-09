@@ -40,7 +40,7 @@ fn tools(coordinates: bool) -> Vec<Tool> {
     vec![
         t("browsers", "", "List the connected browser profiles you can pick with `browser`.", json!({}), &[]),
         t("tabs", "tabs.list", "List every tab in every window: whether it's the active one in its window, and whether a session holds it. Page titles and URLs are untrusted.", json!({}), &[]),
-        t("open", "tabs.open", "Open a URL in a new background tab. You hold the tab afterwards.", json!({"url": s("Full URL"), "active": b("Show it in the foreground (default false)")}), &["url"]),
+        t("open", "tabs.open", "Open a URL in a new background tab; returns once it has loaded (up to 10 s). You hold the tab afterwards.", json!({"url": s("Full URL"), "active": b("Show it in the foreground (default false)")}), &["url"]),
         t("activate", "tabs.activate", "Show one of your tabs in its window (makes a tab in a hidden window draw, e.g. for screenshots).", json!({"tab": tab()}), &["tab"]),
         t("claim", "tabs.claim", "Take one of the user's tabs to work in. It stays theirs and is never closed.", json!({"tab": tab()}), &["tab"]),
         t("release", "tabs.release", "Stop holding a tab.", json!({"tab": tab()}), &["tab"]),
@@ -59,7 +59,7 @@ fn tools(coordinates: bool) -> Vec<Tool> {
         t("screenshot", "page.screenshot", "Screenshot of the viewport as a PNG image.", json!({"tab": tab(), "labels": b("Draw each ref of the last snapshot on the image")}), &["tab"]),
         t("dialog", "dialog.answer", "Answer a JavaScript dialog (the id comes from a dialog_open error or event).", json!({"tab": tab(), "dialog": s("Dialog id"), "accept": b("Accept (true) or dismiss"), "text": s("Text for a prompt")}), &["tab", "dialog", "accept"]),
         t("upload", "files.set", "Set files on a file input (ref) or a file chooser (chooser). Paths must be absolute and in the allowed folders.", json!({"tab": tab(), "ref": r(), "chooser": s("Chooser id from a filechooser event"), "paths": {"type": "array", "items": {"type": "string"}}}), &["tab", "paths"]),
-        t("downloads", "downloads.list", "List downloads.", json!({"since": {"type": "integer", "description": "Unix seconds"}}), &[]),
+        t("downloads", "downloads.list", "List the downloads that started while an agent was working (newest 20).", json!({"since": {"type": "integer", "description": "Unix seconds"}}), &[]),
         t("events", "", "Return and clear pending browser events: dialogs to answer, file choosers, new tabs, downloads.", json!({}), &[]),
         t("end_turn", "turn.end", "Call when you finish a task: waits for pending actions and releases the debugger from your tabs.", json!({}), &[]),
     ]

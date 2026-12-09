@@ -48,8 +48,9 @@ const GONE = /not attached|detached while handling|of different extension/i;
 // Commands that act on the page: never sent again after the attachment changed under them (the page may be
 // another document by then, unchecked), only re-attached for what follows.
 const ACTS = /^(Input\.|Page\.(navigate|reload|navigateToHistoryEntry|handleJavaScriptDialog)$|DOM\.setFileInputFiles$|Runtime\.(evaluate|callFunctionOn)$)/;
-const foreign = (method: string, detail: string): never =>
-  fail("extension_frame", "another extension has a frame in this page, and Chrome doesn't let abu debug a page while it does: try again, or turn that extension off for this site", undefined, { method, detail, untrusted: true });
+const FOREIGN_MSG =
+  "another extension has a frame in this page, and Chrome doesn't let abu debug a page while it does (password managers show one while a form field has focus): page.navigate still works (reload, or another url), or turn that extension off for this site";
+const foreign = (method: string, detail: string): never => fail("extension_frame", FOREIGN_MSG, undefined, { method, detail, untrusted: true });
 
 /**
  * One DevTools command, bounded: a command Chrome doesn't answer within `ms` resets the attachment (so the

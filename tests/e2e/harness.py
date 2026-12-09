@@ -53,6 +53,15 @@ class _Quiet(http.server.SimpleHTTPRequestHandler):
             except BrokenPipeError:                 # the tab was closed first
                 pass
             return
+        if self.path.startswith("/download"):       # a file to save, whatever the query
+            body = b"a file\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", 'attachment; filename="file.bin"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         super().do_GET()
 
 

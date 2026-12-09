@@ -183,6 +183,29 @@ All confirmed by me and fixed; tests fail without the fix where a page can show 
 - #8 value fields read as null in inspect and expect.value: they're read.
 - #9 `wait` with `gone` took a search that stopped early as proof: not any more.
 
+### Second live report (abu-bug-report.md, Helium and Brave, 2026-12-09)
+Checked each claim; fixed what was abu's.
+- #1 Bitwarden's autofill frame stays while a field has focus, so Chrome refuses the debugger until it goes.
+  That's Chrome's rule, but `navigate` (reload, url, back, forward) now falls back to the tabs API when the
+  attach is refused before anything was sent, so the tab is recoverable without closing it. The error says
+  what usually causes it. Naming the extension isn't possible: webNavigation doesn't list other extensions'
+  frames (tried).
+- #2 `downloads` returned the whole browser history with signed URLs: only downloads that started while a
+  session held a tab are listed (newest 20) or sent as events; URLs lose query, fragment and data: payload.
+- #3 a download Brave holds (warning or save dialog) looked like a hang: running downloads report `danger`,
+  `paused` and a note.
+- #4 blob downloads work in Chromium (test): in the live browsers it was most likely the browser's "download
+  multiple files" permission after the earlier download from the same site. Not abu's to see.
+- #5 `open` returned before the page loaded: it waits for the load (10 s, else `loading: true`).
+- #6 labels: work in Chromium; now counted (`labeled`), with a note when there's no whole-page snapshot to
+  draw from, and placed where they cover no other element (beside the box used to sit on the next button).
+- #7 cut text keeps its length (`(N characters)`), so growth past the cut shows in a diff.
+- #8 documented already (known limits). #9: the page's stray `message` event isn't abu's (none in a clean
+  Chromium); disabled-button clicks and big observations are by design.
+- Also: the round before, the browsers ran an old extension copy for hours unnoticed. build.mjs now stamps
+  the build into the manifest's `version_name`, and `abu doctor` flags a profile running another build.
+Tests: 5 new e2e tests (all 5 fail on the previous extension), 1 new Rust test.
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

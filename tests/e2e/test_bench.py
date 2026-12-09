@@ -30,10 +30,53 @@ class Bench(unittest.TestCase):
     def log(self, tab: int) -> list:
         return self.c.call("page.eval", tab=tab, expression="log")["value"]
 
-    def test_snapshot_waits_for_a_loading_page(self):
-        tab, s = self.open("slow")                       # the server answers after 2 s
+    def test_open_and_snapshot_wait_for_a_loading_page(self):
+        r = self.c.call("tabs.open", url=self.b.url("slow"))          # the server answers after 2 s
+        tab = r["tab"]
+        self.addCleanup(lambda: self.c.call("tabs.close", tab=tab))
+        self.assertEqual((r["title"], r.get("loading")), ("Slow page", None))
+        self.c.call("page.eval", tab=tab, expression="setTimeout(() => location.href = '/slow?again', 300); 1")   # eval doesn't settle
+        time.sleep(0.8)                                                    # the 2 s answer is still to come
+        s = self.c.call("page.snapshot", tab=tab)
         self.assertIn('button "Slow button"', s["snapshot"])
         self.assertNotIn("loading", s)
+        self.assertTrue(s["url"].endswith("/slow?again"))
+
+    def test_long_text_keeps_its_length(self):
+        tab, _ = self.open("blank.html")
+        self.c.call("page.eval", tab=tab, expression="document.body.innerHTML = '<p id=p>' + 'x'.repeat(400) + '</p>'; 1")
+        before = self.c.call("page.snapshot", tab=tab)
+        self.assertIn("(400 characters)", before["snapshot"])
+        self.c.call("page.eval", tab=tab, expression="document.getElementById('p').textContent += 'y'; 1")
+        r = self.c.call("input.scroll", tab=tab, direction="down")
+        self.assertIn(r["observation"]["kind"], ("diff", "full"))
+        self.assertIn("(401 characters)", r["observation"]["text"])
+
+    def test_labels_are_counted_and_cover_no_other_element(self):
+        tab, s = self.open("buttons.html")
+        shot = self.c.call("page.screenshot", tab=tab, labels=True)
+        self.assertGreater(shot["labeled"], 10)
+        self.assertNotIn("note", shot)
+        tab2 = self.c.call("tabs.open", url=self.b.url("blank.html"))["tab"]
+        self.addCleanup(lambda: self.c.call("tabs.close", tab=tab2))
+        shot = self.c.call("page.screenshot", tab=tab2, labels=True)          # no snapshot of it yet
+        self.assertEqual(shot["labeled"], 0)
+        self.assertIn("snapshot", shot["note"])
+
+    def test_downloads_are_only_the_agents(self):
+        # The user's own: it starts while abu holds no tab.
+        mine = self.c.call("tabs.open", url=self.b.url("blank.html"))["tab"]
+        self.c.call("page.eval", tab=mine, expression="setTimeout(() => location.href = '/download?mine=user', 1000); 1")
+        self.c.call("tabs.release", tab=mine)
+        time.sleep(3)
+        self.assertTrue(list((self.b.dir / "home").rglob("file*.bin")))
+        tab, s = self.open("blank.html")
+        self.c.call("page.eval", tab=tab, expression="document.body.innerHTML = '<a href=/download?token=secret>Get</a>'; 1")
+        r = self.c.call("input.click", tab=tab, ref=ref(self.c.call("page.snapshot", tab=tab)["snapshot"], "link", "Get"), expect_download=True)
+        self.assertEqual(r["download"]["state"], "complete")
+        listed = self.c.call("downloads.list")["downloads"]
+        self.assertEqual([d["id"] for d in listed], [r["download"]["id"]])
+        self.assertTrue(listed[0]["url"].endswith("/download?…"), listed[0]["url"])
 
     def test_closed_shadow_root_and_native_fields(self):
         tab, s = self.open("widgets.html", interactive=True)
@@ -162,6 +205,13 @@ class ExtensionFrames(unittest.TestCase):
                 c.call("page.snapshot", tab=tab)
             self.assertEqual(cm.exception.code, "extension_frame")
             self.assertIn("chrome-extension://", cm.exception.data["detail"])
+            # The frame keeps the debugger out, but navigate still works (through the tabs API), and the next page
+            # has no such frame.
+            for nav in ({"action": "reload"}, {"url": b.url("blank.html")}):
+                r = c.call("page.navigate", tab=tab, **nav)
+                self.assertEqual((r["debugger"], r["observation"]), (False, None))
+            self.assertTrue(r["url"].endswith("blank.html"))
+            self.assertIn("Nothing here", c.call("page.snapshot", tab=tab)["snapshot"])
             c.call("tabs.close", tab=tab)
 
 

@@ -39,12 +39,17 @@ const page = async (tab: number) => {
   return { url: t.url ?? "", title: t.title ?? "" };
 };
 
-export function navigate(tab: number, session: string, p: P) {
+function navAction(p: P): "url" | "back" | "forward" | "reload" {
   const action = p.url !== undefined ? "url" : p.action;
   if (action === "url" ? typeof p.url !== "string" || !p.url : !["back", "forward", "reload"].includes(action)) {
     fail("bad_request", "page.navigate needs a url, or action back, forward or reload");
   }
   if (action === "url" && !allows(p.url)) fail("blocked_site", "that site is blocked by the site lists, or isn't http(s)");
+  return action;
+}
+
+export function navigate(tab: number, session: string, p: P) {
+  const action = navAction(p);
   return acting(async (sent) => {
     const w = await watch(tab);
     let expectNav = true;
@@ -66,6 +71,25 @@ export function navigate(tab: number, session: string, p: P) {
     const settled = await settle(tab, w, expectNav);
     return { ...(await page(tab)), observation: await observe(session, tab, settled), untrusted: true };
   });
+}
+
+/**
+ * page.navigate while another extension's frame keeps the debugger out of the page (nothing was sent yet):
+ * through the tabs API, which needs no debugger, then waits for the load. No observation: the next snapshot
+ * says whether the frame went away with the old page.
+ */
+export function navigateWithoutDebugger(tab: number, session: string, p: P) {
+  const action = navAction(p);
+  return inTab(tab, () => acting(async (sent) => {
+    const t = await tabs.held(tab, session);
+    el.checkPage(t.url || t.pendingUrl || "");
+    sent();
+    if (action === "url") await chrome.tabs.update(tab, { url: p.url });
+    else if (action === "reload") await chrome.tabs.reload(tab);
+    else await (action === "back" ? chrome.tabs.goBack(tab) : chrome.tabs.goForward(tab)).catch(() => fail("bad_request", `there's no page to go ${action} to`, "no"));
+    const done = await tabs.settled(tab, 30_000);
+    return { ...(await page(tab)), observation: null, ...(done ? {} : { loading: true }), debugger: false, untrusted: true };
+  }));
 }
 
 /** Waits up to 10 s for the tab's navigation to commit and its document to be parsed; false if it didn't. */
@@ -187,6 +211,7 @@ async function sameDocument(tab: number, session: string, doc: string) {
 async function draw(tab: number, session: string, p: P, data: string, mime: string, bitmap: ImageBitmap, quality: number) {
   const scale = Math.min(1, 4096 / Math.max(bitmap.width, bitmap.height));
   const b = p.labels ? baseline(session, tab) : undefined;
+  let placedCount = 0;
   if (scale === 1 && !p.labels) return { data, mime, width: bitmap.width, height: bitmap.height };
   const W = Math.round(bitmap.width * scale), H = Math.round(bitmap.height * scale);
   const canvas = new OffscreenCanvas(W, H);
@@ -197,33 +222,44 @@ async function draw(tab: number, session: string, p: P, data: string, mime: stri
     const k = W / vp.clientWidth;
     g.font = `bold ${Math.round(11 * k)}px sans-serif`;
     g.lineWidth = Math.max(1, k);
-    const placed: number[][] = [];
-    const free = ([x, y, w, h]: number[]) => x >= 0 && y >= 0 && x + w <= W && y + h <= H &&
-      placed.every(([a, b, c, d]) => x + w <= a || a + c <= x || y + h <= b || b + d <= y);
+    const overlap = ([x, y, w, h]: number[], [a, b, c, d]: number[]) => !(x + w <= a || a + c <= x || y + h <= b || b + d <= y);
+    const boxes: [string, number[]][] = [];
     for (const ref of Object.keys(b.refs)) {
       const r = refs.lookup(tab, ref);
       const q = r && (await el.send(tab, "DOM.getContentQuads", { backendNodeId: r.backendNodeId }).catch(() => null));
       const quad: number[] | undefined = q?.quads?.[0];
       if (!quad) continue;
       const xs = [quad[0], quad[2], quad[4], quad[6]], ys = [quad[1], quad[3], quad[5], quad[7]];
-      const [x, y, w, h] = [Math.min(...xs) * k, Math.min(...ys) * k, (Math.max(...xs) - Math.min(...xs)) * k, (Math.max(...ys) - Math.min(...ys)) * k];
-      if (x + w < 0 || y + h < 0 || x > W || y > H) continue;
+      const box = [Math.min(...xs) * k, Math.min(...ys) * k, (Math.max(...xs) - Math.min(...xs)) * k, (Math.max(...ys) - Math.min(...ys)) * k];
+      if (box[0] + box[2] >= 0 && box[1] + box[3] >= 0 && box[0] <= W && box[1] <= H) boxes.push([ref, box]);
+    }
+    // A label goes where it covers no other label and no other element: beside its box, above it, at the box's
+    // right edge; else in the box's own corner.
+    const placed: number[][] = [];
+    const free = (s: number[], own: number[]) => s[0] >= 0 && s[1] >= 0 && s[0] + s[2] <= W && s[1] + s[3] <= H &&
+      !placed.some((l) => overlap(s, l)) && !boxes.some(([, o]) => o !== own && overlap(s, o));
+    for (const [ref, box] of boxes) {
+      const [x, y, w, h] = box;
       g.strokeStyle = "#d6125a";
       g.strokeRect(x, y, w, h);
-      // Beside the box first (text is mostly at its left), then at its right edge, above it, at its corner.
       const tw = g.measureText(ref).width + 4 * k, th = 14 * k, mid = y + (h - th) / 2;
-      const spots = [[x + w + 2 * k, mid], [x + w - tw, mid], [x, y - th], [x, y]].map(([a, c]) => [a, c, tw, th]);
-      const [lx, ly] = spots.find(free) ?? [Math.max(0, Math.min(x, W - tw)), y - th >= 0 ? y - th : Math.max(0, y)];
+      const spots = [[x + w + 2 * k, mid], [x, y - th], [x + w - tw, mid]].map(([a, c]) => [a, c, tw, th]);
+      const [lx, ly] = spots.find((s) => free(s, box)) ?? [Math.max(0, Math.min(x, W - tw)), Math.max(0, Math.min(y, H - th))];
       placed.push([lx, ly, tw, th]);
       g.fillStyle = "#d6125a";
       g.fillRect(lx, ly, tw, th);
       g.fillStyle = "#fff";
       g.fillText(ref, lx + 2 * k, ly + th - 3 * k);
     }
+    placedCount = placed.length;
   }
   const blob = await canvas.convertToBlob({ type: mime, quality: quality / 100 });
   const out: Record<string, unknown> = { data: base64(await blob.arrayBuffer()), mime, width: W, height: H };
-  if (p.labels) out.revision = b?.revision ?? null;
+  if (p.labels) {
+    out.revision = b?.revision ?? null;
+    out.labeled = placedCount;
+    if (!b) out.note = "no labels: take a whole-page snapshot of this page first";
+  }
   return out;
 }
 

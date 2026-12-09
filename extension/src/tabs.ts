@@ -26,6 +26,7 @@ const save = () => chrome.storage.session.set({ holds: Object.fromEntries(holds)
 export const holdOf = (tab: number) => holds.get(tab);
 export const heldBy = (session: string) => [...holds].filter(([, h]) => h.session === session).map(([t, h]) => ({ tab: t, how: h.how }));
 export const sessionOf = (tab: number) => holds.get(tab)?.session;
+export const anyHeld = () => holds.size > 0;
 
 export function allHolds(): Record<string, { tab: number; how: How }[]> {
   const out: Record<string, { tab: number; how: How }[]> = {};
@@ -82,7 +83,20 @@ export async function open(session: string, url: string, active = false) {
   }
   holds.set(tab.id!, { session, how: "opened", opened_by: session });
   await save();
-  return { tab: tab.id, url: tab.pendingUrl ?? tab.url ?? url, focus_may_move: focusMayMove };
+  const done = await settled(tab.id!, 10_000);
+  const t = await chrome.tabs.get(tab.id!).catch(() => tab);
+  return { tab: tab.id, url: t.url || t.pendingUrl || url, title: t.title ?? "", focus_may_move: focusMayMove, ...(done ? {} : { loading: true }), untrusted: true };
+}
+
+/** Waits up to `ms` for the tab's navigation to commit and its load to finish (no debugger needed); false if it didn't. */
+export async function settled(tab: number, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const t = await chrome.tabs.get(tab).catch(() => fail("no_tab", "there is no tab with that id (it was closed)"));
+    if (!t.pendingUrl && t.status === "complete") return true;
+    if (Date.now() >= end) return false;
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 export async function claim(session: string, tab: number) {

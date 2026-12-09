@@ -609,6 +609,7 @@ mod tests {
             ext,
             connected,
             file_access: connected.then_some(true),
+            outdated: false,
         }
     }
 

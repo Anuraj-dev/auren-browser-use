@@ -64,7 +64,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
 | `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
-| `extension_frame` | another extension has a frame in the page, and Chrome doesn't let abu debug a page while it does (abu retries for ~3 s first; `error.data.detail` has Chrome's words) |
+| `extension_frame` | another extension has a frame in the page, and Chrome doesn't let abu debug a page while it does (abu retries for ~3 s first; `error.data.detail` has Chrome's words). Password managers show one while a form field has focus; `page.navigate` still works |
 | `timeout` | the action didn't finish in time |
 | `cdp_error` | Chrome refused a DevTools command |
 | `internal` | a bug |
@@ -97,8 +97,9 @@ the next turn. Also happens by itself after `idle_detach` seconds without page w
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
 - `held`: `null`, or `{session, how: "opened" | "claimed"}`.
 
-**`tabs.open`** `{url, active?: false}` → `{tab, url, focus_may_move}`. Opens in the background of the
-last-focused normal window (or a new unfocused normal window when there's none). Held as `opened`.
+**`tabs.open`** `{url, active?: false}` → `{tab, url, title, focus_may_move, loading?, untrusted: true}`. Opens
+in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
+as `opened`. Returns once the page has loaded, or after 10 s with `loading: true`.
 
 **`tabs.claim`** `{tab}` → `{tab, url, title, untrusted: true}`. The user's tab (any window type, app windows
 included) becomes the session's to work in. It stays the user's: never closed. `held_by_other` if another
@@ -115,7 +116,10 @@ over MCP as `activate`: a tab that doesn't draw (its window hidden) can be scree
 ### Page
 
 **`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` →
-`{url, title, observation, untrusted: true}`.
+`{url, title, observation, untrusted: true}`. While another extension's frame keeps the debugger out of the
+page (`extension_frame`, nothing sent yet), it navigates through the tabs API instead and returns
+`{url, title, observation: null, debugger: false, loading?}` once the page has loaded (up to 30 s): a reload
+or another page usually drops that frame.
 
 **`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000, find?, ref?}` →
 `{url, title, snapshot, revision, refs, truncated, loading?, found?, untrusted: true}`. `refs` maps each ref
@@ -154,8 +158,9 @@ colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) w
 element's form or composer box, equal for elements that belong together (the `same_form` rule).
 
 **`page.screenshot`** `{tab, labels?: false, format?: "png" | "jpeg", quality?}` →
-`{data (base64), mime, width, height, revision?}`. `labels` draws each ref of the session's last snapshot on
-the image (in the extension, never in the page), beside its box where there's room. The tab is kept drawing
+`{data (base64), mime, width, height, revision?, labeled?, note?}`. `labels` draws each ref of the session's
+last whole-page snapshot on the image (in the extension, never in the page), where its label covers no other
+element or label; `labeled` counts them, and `note` says when there's no such snapshot to draw from. The tab is kept drawing
 while it's captured; one that doesn't draw within 10 s (a hidden or minimized window) is `timeout`.
 
 **`page.wait`** `{tab, text, gone?: false, seconds?: 10}` → `{met, observation, untrusted: true}`. Waits
@@ -233,8 +238,11 @@ already answered or whose document is gone is `stale_ref`.
 **`dialog.answer`** `{tab, dialog, accept, text?}` → `{observation}`. `dialog` is the id from
 `dialog.opened`; a late answer to a dialog that's gone is `stale_ref`.
 
-**`downloads.list`** `{since?: unix seconds}` → `{downloads: [{id, url, path, state, bytes, mime, ended}],
-untrusted: true}`.
+**`downloads.list`** `{since?: unix seconds}` → `{downloads: [{id, url, path, state, bytes, mime, ended, danger?,
+paused?, note?}], untrusted: true}`: the newest 20 downloads that started while some session held a tab. The
+user's other downloads are never reported, here or in events. URLs lose their query, fragment and `data:`
+payload. A download still running gets `danger`/`paused` and a `note` when the browser holds it (a download
+warning or a save dialog waiting for the user); `input.click`'s `download` gets the same.
 
 ## Events
 
@@ -251,7 +259,7 @@ untrusted: true}`.
 | `download.failed` | `{id, url, error}` |
 
 Every event has `seq`, increasing per host. Page and tab events go to connections of the session holding
-the tab; download events to every connection. All carry `untrusted: true` where they hold page text.
+the tab; download events (only for downloads that started while a session held a tab) to every connection. All carry `untrusted: true` where they hold page text.
 
 ## Host ↔ extension
 

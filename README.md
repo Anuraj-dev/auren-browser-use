@@ -61,8 +61,10 @@ closes a user's tab.
 ### For agents (MCP)
 
 ```json
-{"mcpServers": {"browser": {"command": "abu", "args": ["mcp"]}}}
+{"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}
 ```
+
+In Claude Code: `claude mcp add abu -s user -- abu mcp`.
 
 The MCP server offers tabs, navigation, snapshots, clicks, typing, keys, scrolling, selects, dialogs, uploads
 and screenshots, and wraps everything that comes from a page as untrusted data. It doesn't offer running page

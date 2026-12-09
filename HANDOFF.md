@@ -82,7 +82,7 @@ python3 -m unittest discover -s tests/e2e -v      # 34 tests, about 70 s; two te
    ```
 6. **Point an agent at it.** For MCP clients:
    ```json
-   {"mcpServers": {"browser": {"command": "abu", "args": ["mcp"]}}}
+   {"mcpServers": {"abu": {"command": "abu", "args": ["mcp"]}}}
    ```
    For Auren, follow `docs/auren-migration.md`; that is Phase 2.
 7. **After you upgrade abu,** run `abu setup` again. If the extension changed, it tells you which profiles

@@ -186,6 +186,20 @@ What Chromium needed (found while building M3):
 - While a JavaScript dialog is open, CDP calls that run page script never return: page work stops waiting when
   a dialog opens, and `dialog.answer` runs outside the tab's queue so it can unblock a stuck action.
 
+### Cursor
+
+So a person watching can follow an agent, `cursor.ts` draws a cursor in the top frame of the page it acts on:
+an arrow that glides to each input point, a ring per press (a diamond for the right button, one ring per
+click of a double click), a grab and a release for a drag, chevrons for a scroll, and the session's name. It is
+fire-and-forget: drawing goes straight to `chrome.debugger` with its own short timeout (never `cdp()`, whose
+timeout resets the attachment), is never awaited by the action, and drops every failure. It lives in its own
+isolated world, in a closed shadow root inside an `inert`, `aria-hidden`, `pointer-events: none` popover (the
+top layer, above modal dialogs and fullscreen), animated with transforms only. So it is out of the AX
+snapshot and out of `DOM.getNodeForLocation` hit tests; the settle observer skips mutations of it; and
+`page.screenshot` hides it (inside its shadow root, so nothing the page observes changes) while it captures.
+A new document gets a new one, starting where the last one was. `cursor = false` in config.toml (passed in
+`policy.set`) means it is never injected.
+
 ## Events
 
 Each event has a per-host sequence number `seq`. A client that reconnects can't know what it missed: it

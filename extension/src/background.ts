@@ -36,6 +36,7 @@ const handlers: Record<string, Handler> = {
       block: (p.block ?? []).map(String),
       upload_dirs: (p.upload_dirs ?? []).map(String),
       idle_detach: Number(p.idle_detach) || 30,
+      cursor: p.cursor !== false,
     } satisfies Policy);
     return {};
   },

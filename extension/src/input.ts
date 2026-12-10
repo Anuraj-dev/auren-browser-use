@@ -4,6 +4,7 @@
  * the tab's queue (page.ts) and returns an observation.
  */
 import { AbuError, acting, fail } from "./errors";
+import * as cursor from "./cursor";
 import { cdp, chooser, dropChooser, onCdpEvent } from "./debugger";
 import * as el from "./element";
 import { observe, settle, watch, type Watch } from "./observe";
@@ -123,6 +124,7 @@ export function click(tab: number, session: string, p: P) {
     const t = byPoint ? await targetAt(tab, p.x, p.y, fs) : await el.resolve(tab, p.ref, fs);
     await el.checkExpect(tab, p.expect, byPoint ? null : t, fs); // early: before anything the page can see
     const pt = p.strategy === "script" ? null : byPoint ? { x: p.x, y: p.y } : await el.aim(tab, t);
+    if (pt) cursor.show(tab, session, { kind: "click", x: pt.x, y: pt.y, button: opts.button, count: opts.count });
     const page = (await chrome.tabs.get(tab)).url ?? "";
     const w = await watch(tab);
     const downloads = p.expect_download ? armDownloads() : null;
@@ -355,6 +357,7 @@ export function type(tab: number, session: string, p: P) {
     if (!prep.kind) fail("bad_request", "that element isn't a text field");
     let secret = prep.password; // a password at any point: its value never leaves
     const pt = await el.aim(tab, t).catch((e) => (e instanceof AbuError && e.code === "not_hit" ? null : Promise.reject(e)));
+    if (pt) cursor.show(tab, session, { kind: "type", x: pt.x, y: pt.y });
     const w = await watch(tab);
     const unchecked = () => finish(tab, session, w, { check: "unchecked" });
     let armed: el.Armed | null = null;
@@ -444,6 +447,7 @@ export function drag(tab: number, session: string, p: P) {
     if (!dst) await el.frameAt(tab, fs, to.x, to.y);
     const from = await el.aim(tab, src);
     if (dst) to = await el.visiblePoint(tab, dst);
+    cursor.show(tab, session, { kind: "drag", x: from.x, y: from.y, to_x: to.x, to_y: to.y });
     const w = await watch(tab);
     let armed: el.Armed | null = null;
     let data: unknown = null;
@@ -536,6 +540,7 @@ export function scroll(tab: number, session: string, p: P) {
       }`);
     }
     const before = await offsets();
+    cursor.show(tab, session, { kind: "scroll", x, y, dir: p.direction });
     const w = await watch(tab);
     let armed: el.Armed | null = null;
     try {
@@ -612,6 +617,7 @@ export function hover(tab: number, session: string, p: P) {
     const t = await el.resolve(tab, p.ref, fs);
     await el.checkExpect(tab, p.expect, t, fs);
     const { x, y } = await el.aim(tab, t);
+    cursor.show(tab, session, { kind: "hover", x, y });
     const w = await watch(tab);
     let armed: el.Armed | null = null;
     try {

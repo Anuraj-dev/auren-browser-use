@@ -18,7 +18,7 @@ import zlib
 from harness import Browser
 
 SESSION = "cursor-agent-7"
-INK = (0xD6, 0x12, 0x5A)
+INK = (0xD9, 0x77, 0x57)
 
 
 def ref(snapshot: str, role: str, name: str) -> str:

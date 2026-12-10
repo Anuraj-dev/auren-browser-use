@@ -190,8 +190,13 @@ What Chromium needed (found while building M3):
 ### Cursor
 
 So a person watching can follow an agent, `cursor.ts` draws a cursor in the top frame of the page it acts on:
-an arrow that glides to each input point, a ring per press (a diamond for the right button, one ring per
-click of a double click), a grab and a release for a drag, chevrons for a scroll, and the session's name. It is
+an orange arrow that moves to each input point, a ring per press (a diamond for the right button, one ring per
+click of a double click), a grab and a release for a drag, chevrons for a scroll, and the session's name. The
+arrow's shape and motion are adapted from Open Browser Use (MIT): springs along the best of a few curved paths,
+turned along the path and narrowed by speed, a short straight "scoot" for small moves, a brief wiggle on arrival,
+and a scale-and-blur in and out (it fades after 15 s idle). Its tip is the input point, and each action's effect
+plays when the tip gets there. The frame loop (requestAnimationFrame, with a timer for a tab that isn't drawing)
+stops once everything has settled. It is
 fire-and-forget: drawing goes straight to `chrome.debugger` with its own short timeout (never `cdp()`, whose
 timeout resets the attachment), is never awaited by the action, and drops every failure. It lives in its own
 isolated world, in a closed shadow root inside an `inert`, `aria-hidden`, `pointer-events: none` popover (the

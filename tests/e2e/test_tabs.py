@@ -1,9 +1,10 @@
 """M2: connection, identity, tabs and ownership, events."""
 
 import queue
+import subprocess
 import unittest
 
-from harness import Browser, abu_client
+from harness import CHROMIUM, Browser, abu_client
 from test_page import ref
 
 
@@ -20,7 +21,9 @@ class Tabs(unittest.TestCase):
     def test_identity_ownership_events(self):
         with Browser(config='block = ["blocked.test"]\n') as b:
             ident = b.c.hello["identity"]
-            self.assertEqual(ident["browser"], "chromium")
+            # CI runs Chrome for Testing under the name `chromium`: abu says which browser it really is
+            version = subprocess.run([CHROMIUM, "--version"], capture_output=True, text=True).stdout
+            self.assertEqual(ident["browser"], "chrome" if "Chrome for Testing" in version else "chromium")
             self.assertEqual(ident["profile_dir"], "Default")
             self.assertFalse(ident["default_data_dir"])
             self.assertEqual(b.c.hello["policy"]["block"], ["blocked.test"])

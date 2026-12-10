@@ -164,8 +164,9 @@ takes an optional `expect`, checked inside the tab's queue right before the inpu
 - `same_form`: the target and `field` belong together (Auren's `same_box`): the same form, or with no form the
   same composer box (the largest box around the field with no other text field), and that form or box holds
   exactly one text field. A form with two text fields can't say which one its button sends, so it is refused.
-  Hidden, disabled and non-text inputs (checkboxes, files, buttons) don't count, nor does a text field outside
-  that box, like a search box elsewhere on the page.
+  Non-text inputs (checkboxes, files, buttons), disabled fields and fields that aren't drawn (`display: none`,
+  `hidden`, `visibility: hidden`) don't count, nor does a text field outside that box, like a search box
+  elsewhere on the page. A field hidden by being moved off screen or made transparent still counts.
 
 Any mismatch fails with `expect_failed` and nothing is sent. `page.inspect` reads the same facts without
 acting (Auren's `label_of`, `field_of`, `value_of`).
@@ -259,8 +260,8 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
   abu never removes another extension's frame.
 - **User wins.** If the user cancels the debugger (the bar's Cancel), the tab refuses page work with
   `user_cancelled` until the session's next `turn.end` (unless that one says `keep_cancel`, for a client whose
-  end-of-turn reset might otherwise wipe a Cancel that arrived a moment before it). If DevTools or another extension holds the tab, it's
-  `debugger_busy`; abu never fights for it.
+  end-of-turn reset might otherwise wipe a Cancel that arrived a moment before it). If DevTools or another
+  extension holds the tab, it's `debugger_busy`; abu never fights for it.
 - Never closes a tab it didn't open; never kills a browser.
 
 ## Limits

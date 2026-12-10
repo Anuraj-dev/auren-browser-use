@@ -84,8 +84,8 @@ Every page and input method takes `tab` (a Chrome tab id) and needs the tab held
 **`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [{tab, how}]}}`.
 `file_access`: whether "Allow access to file URLs" is on (uploads need it).
 
-**`turn.end`** `{keep_cancel?: false}` → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
-tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
+**`turn.end`** `{keep_cancel?: false}` → `{detached: [tab]}`. A barrier: waits for the session's queued and
+running actions on its tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
 included, unless another session holds the tab now: its attachment is that session's), resets focus
 emulation and interception, and clears `user_cancelled`. Detaching goes through each tab's queue, so it never
 cuts into another session's action. Requests sent after it start
@@ -113,7 +113,8 @@ session holds it; a no-op if this session already does.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
-**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the tab is really gone; a page
+**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the
+tab is really gone; a page
 that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 
 **`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
@@ -199,8 +200,9 @@ Every input method takes an optional `expect` (all parts optional, checked right
 - `same_form`: needs a `ref` and `field`. The target and the field share a form or composer box that holds
   exactly one text field. A form with two text fields is refused (`expect_failed`, `error.data.guard`
   `same_form`, a message saying so): its button doesn't tell which field it sends. A composer box is the
-  largest box around the field with no other text field. Hidden, disabled and non-text inputs (checkbox, file,
-  button, ...) don't count, nor does a text field outside the box (a search box elsewhere on the page).
+  largest box around the field with no other text field. Non-text inputs (checkbox, file, button, hidden
+  type, ...), disabled fields and fields that aren't drawn (`display: none`, `hidden`, `visibility: hidden`)
+  don't count, nor does a text field outside the box (a search box elsewhere on the page).
 
 A part that doesn't hold fails with `expect_failed`, nothing is sent, and `error.data.guard` names it. The
 parts are checked again inside the page on every input event the target receives: a change after the check
@@ -240,9 +242,10 @@ then read back (`differs` with `value` if the page's handlers changed it); a val
 these fields' values too.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
-`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`). An
-`expect.field` and `expect.value` are checked right before the keys and again in the page at the key event
-itself, with or without `ref`: a field that no longer holds the text stops the key (`expect_failed`).
+`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field
+(`not_focused`). An `expect.field` and `expect.value` are checked right before the keys and again in the page
+at the key event itself, with or without `ref`: a field that no longer holds the text stops the key
+(`expect_failed`).
 
 **`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved, observation}`. Mouse-wheel
 events over the page (or over `ref`'s scrollable box), `amount` viewports.

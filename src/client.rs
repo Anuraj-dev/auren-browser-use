@@ -197,7 +197,9 @@ impl Conn {
         w.set_read_timeout(Some(timeout)).ok();
         w.set_write_timeout(Some(timeout)).ok();
         let mut c = Conn { r: BufReader::new(r), w, next: 0, events: VecDeque::new() };
-        let hello = c.call("hello", json!({"session": session, "client": client}))?;
+        // An agent's MCP server: when it exits, the host hands its tabs back to the user.
+        let release = client == "abu-mcp";
+        let hello = c.call("hello", json!({"session": session, "client": client, "release_on_close": release}))?;
         if hello["protocol"] != 1 {
             return Err(CallError::new("bad_protocol", format!("{} speaks protocol {}, not 1", host.key, hello["protocol"])));
         }

@@ -109,6 +109,15 @@ removes them on exit only if they are still its own (same inode, same instance i
   (`held_by_other`); claiming a tab you already hold is a no-op and keeps `how`. `tabs.close` closes only tabs
   the session holds as `opened`. `tabs.release` drops the hold; a released opened tab is the user's from then
   on and is never closed by abu.
+- `abu mcp` without `-s` names its session after the agent (MCP `initialize` clientInfo) plus a random
+  suffix, so two agents never share tabs. Its hello sets `release_on_close`: when the session's last such
+  connection has been closed for 5 s (time for a client to reconnect), the host sends the extension
+  `session.end` (host-only), which detaches the session's tabs and releases every hold. CLI and Python
+  sessions never set it, so `cli` and `auren` keep their tabs across connections. A connection the host
+  shut for being too slow doesn't count as leaving (the agent reconnects on its next call). `session.end`
+  waits for the session's requests still running, then detaches and releases each tab in one queue step.
+  Limit: if the host itself dies inside the grace, nobody sends `session.end`; those holds stay until the
+  browser restarts (the tabs remain open and usable).
 - A tab opened by a page in a tab the session holds (a `target=_blank` link, `window.open`) is held as
   `opened` by the same session, and a `tab.opened` event says so.
 - New tabs open in the background (`active: false`) in the last-focused normal window: no window is raised,

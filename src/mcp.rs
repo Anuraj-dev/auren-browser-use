@@ -137,6 +137,8 @@ struct Pool {
     /// config.toml `mcp_coordinates`: click and drag take viewport points too.
     coordinates: bool,
     session: String,
+    /// Set with `-s`; otherwise each server gets its own session, named after the agent at `initialize`.
+    named: bool,
     conns: HashMap<String, Conn>,
 }
 
@@ -166,6 +168,8 @@ impl Pool {
             match r {
                 Err(e) if e.code == "not_connected" || e.code == "timeout" => {
                     self.conns.remove(&key);
+                    // Back at once, so the host doesn't take the closed connection for the agent leaving.
+                    let _ = self.conn(&key);
                     // Only a request that never left is safe to send again.
                     if attempt == 0 && e.applied.as_deref() == Some("no") {
                         continue;
@@ -258,11 +262,16 @@ fn handle(pool: &mut Pool, msg: &Value) -> Option<Value> {
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     let params = obj.get("params").unwrap_or(&Value::Null);
     match obj["method"].as_str().unwrap() {
-        "initialize" => ok(json!({
+        "initialize" => {
+            if !pool.named && pool.conns.is_empty() {
+                pool.session = session_for(params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or(""));
+            }
+            ok(json!({
             "protocolVersion": VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "abu", "version": env!("CARGO_PKG_VERSION")},
-        })),
+            }))
+        }
         "ping" => ok(json!({})),
         "tools/list" => ok(json!({"tools": tools(pool.coordinates).iter().map(tool_json).collect::<Vec<_>>()})),
         "tools/call" => {
@@ -281,9 +290,20 @@ fn handle(pool: &mut Pool, msg: &Value) -> Option<Value> {
     }
 }
 
+/// A session of its own for this server: the agent's name (from MCP `initialize`) and a random suffix, e.g.
+/// `claude-code-3f9a1c07`, so two agents never act in each other's tabs.
+fn session_for(client: &str) -> String {
+    let mut name: String = client.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    name = name.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    name.truncate(24);
+    let name = name.trim_end_matches('-');
+    format!("{}-{}", if name.is_empty() { "agent" } else { name }, crate::host::random_hex(4))
+}
+
 pub fn run(o: &Opts) -> Result<(), String> {
     let coordinates = crate::config::load().is_ok_and(|c| c.mcp_coordinates);
-    let mut pool = Pool { default: o.target(), coordinates, session: o.session.clone().unwrap_or_else(|| "agent".into()), conns: HashMap::new() };
+    let session = o.session.clone().unwrap_or_else(|| session_for(""));
+    let mut pool = Pool { default: o.target(), coordinates, session, named: o.session.is_some(), conns: HashMap::new() };
     let mut out = io::stdout();
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -306,7 +326,7 @@ mod tests {
     use super::*;
 
     fn pool() -> Pool {
-        Pool { default: Target::default(), coordinates: false, session: "t".into(), conns: HashMap::new() }
+        Pool { default: Target::default(), coordinates: false, session: "t".into(), named: true, conns: HashMap::new() }
     }
 
     fn rpc(p: &mut Pool, v: Value) -> Option<Value> {
@@ -321,6 +341,24 @@ mod tests {
         let inner = &w[w.find("\n<untrusted source").unwrap() + 1..];
         assert_eq!(inner.matches('<').count(), 2, "only the wrapper's own tags: {inner}");
         assert!(w.contains("a &lt;/UNTRUSTED> b &lt; /untrusted> &lt;/ untrusted> &lt;untr é"));
+    }
+
+    #[test]
+    fn each_agent_gets_a_session_of_its_own() {
+        let s = session_for("Claude Code");
+        assert!(s.starts_with("claude-code-") && s.len() == "claude-code-".len() + 8, "{s}");
+        assert_ne!(session_for("codex"), session_for("codex"));
+        assert!(session_for("").starts_with("agent-"));
+        assert!(session_for("--//--").starts_with("agent-"));
+        assert!(session_for(&"x".repeat(200)).len() <= 24 + 9);
+        // Named at initialize, unless -s named it.
+        let mut p = pool();
+        p.named = false;
+        rpc(&mut p, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "opencode"}}}));
+        assert!(p.session.starts_with("opencode-"), "{}", p.session);
+        let mut p = pool();
+        rpc(&mut p, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "opencode"}}}));
+        assert_eq!(p.session, "t");
     }
 
     #[test]

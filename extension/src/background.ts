@@ -47,6 +47,14 @@ const handlers: Record<string, Handler> = {
     sessions: tabs.allHolds(),
   }),
   "turn.end": (_p, s) => debug.turnEnd(s),
+  // From the host only, once an agent's MCP server has gone. Its requests still running finish first (a claim
+  // or open among them would otherwise hold a tab after the cleanup), then its turn ends and every hold goes.
+  "session.end": async (_p, s) => {
+    await Promise.allSettled([...(running.get(s) ?? [])]);
+    for (const { tab } of tabs.heldBy(s)) debug.enterTurn(s, tab);
+    await debug.turnEnd(s);
+    return tabs.endSession(s, debug.detach);
+  },
   "tabs.list": () => tabs.list(),
   "tabs.open": (p, s) => tabs.open(s, p.url, p.active),
   // ownership changes wait for the tab's running action, so it never runs under another session's hold
@@ -92,6 +100,21 @@ let port: chrome.runtime.Port | null = null;
 let backoff = 1000;
 let retry: ReturnType<typeof setTimeout> | undefined;
 
+/** Each session's requests still running, from the moment they arrive (for session.end to wait on). */
+const running = new Map<string, Set<Promise<unknown>>>();
+
+function receive(msg: { id: number; method: string; params?: Params; session?: string }) {
+  const work = onMessage(msg);
+  const s = msg.session;
+  if (typeof s !== "string" || msg.method === "session.end") return;
+  if (!running.has(s)) running.set(s, new Set());
+  running.get(s)!.add(work);
+  work.finally(() => {
+    running.get(s)?.delete(work);
+    if (running.get(s)?.size === 0) running.delete(s);
+  });
+}
+
 async function onMessage(msg: { id: number; method: string; params?: Params; session?: string }) {
   backoff = 1000;
   const origin = port; // a reply goes back on the connection the request came from, or nowhere
@@ -126,7 +149,7 @@ function connect() {
   }
   port = p;
   setSender((m) => p.postMessage(m));
-  p.onMessage.addListener(onMessage);
+  p.onMessage.addListener(receive);
   p.onDisconnect.addListener(() => {
     void chrome.runtime.lastError; // read it so Chrome doesn't log it as unchecked
     if (port === p) {

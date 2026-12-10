@@ -39,7 +39,10 @@ fn acting(method: &str) -> bool {
 }
 
 /// Only the host may send these to the extension.
-const HOST_ONLY: &[&str] = &["identity.probe", "policy.set", "ping"];
+const HOST_ONLY: &[&str] = &["identity.probe", "policy.set", "ping", "session.end"];
+/// How long a session that asked for `release_on_close` may be without a connection before its tabs go back
+/// to the user: long enough for its client to reconnect after a dropped connection.
+const RELEASE_GRACE: Duration = Duration::from_secs(5);
 
 /// An error reply; `applied: "no"` for methods that act, since the host refused before sending anything.
 fn refuse(id: &Value, method: &str, code: &str, message: &str) -> Value {
@@ -56,12 +59,14 @@ struct Outbox {
     tx: SyncSender<Arc<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
     stream: Arc<UnixStream>,
+    /// Set before the host shuts a client out for being too slow (not the client leaving).
+    dropped: Arc<AtomicBool>,
 }
 
 impl Outbox {
     fn new(stream: UnixStream) -> (Outbox, Receiver<Arc<Vec<u8>>>) {
         let (tx, rx) = sync_channel(CLIENT_QUEUE);
-        (Outbox { tx, queued: Arc::new(AtomicUsize::new(0)), stream: Arc::new(stream) }, rx)
+        (Outbox { tx, queued: Arc::new(AtomicUsize::new(0)), stream: Arc::new(stream), dropped: Arc::new(AtomicBool::new(false)) }, rx)
     }
 
     /// Queues a serialized line. False (and the connection is shut) when the client can't keep up.
@@ -69,6 +74,7 @@ impl Outbox {
         let n = line.len();
         if self.queued.fetch_add(n, Ordering::Relaxed) + n > CLIENT_BYTES || self.tx.try_send(line).is_err() {
             self.queued.fetch_sub(n, Ordering::Relaxed);
+            self.dropped.store(true, Ordering::SeqCst);
             self.close();
             return false;
         }
@@ -151,6 +157,9 @@ struct Host {
     out: Mutex<io::Stdout>,
     pending: Mutex<HashMap<u64, Pending>>,
     clients: Mutex<HashMap<u64, Client>>,
+    /// Sessions that asked for `release_on_close`, each with a generation that every hello and close of the
+    /// session bumps: a grace timer ends the session only if nothing happened to it since the timer started.
+    ending: Mutex<HashMap<String, u64>>,
     connections: AtomicUsize,
     next_id: AtomicU64,
     seq: AtomicU64,
@@ -185,6 +194,40 @@ impl Host {
         if out.is_some_and(|o| !o.send(v)) {
             self.drop_client(client);
         }
+    }
+
+    /// A hello for `session`: a pending end is off. `release` marks the session as one that ends when it's gone.
+    fn arrived(&self, session: &str, release: bool) {
+        let mut ending = self.ending.lock().unwrap();
+        if let Some(g) = ending.get_mut(session) {
+            *g += 1;
+        } else if release {
+            ending.insert(session.to_owned(), 0);
+        }
+    }
+
+    /// A connection of `session` closed by its client. If the session asked for `release_on_close` and has no
+    /// connection and no new hello for RELEASE_GRACE, the extension is told it ended: it detaches from the
+    /// session's tabs and lets go of them (opened ones stay open, as the user's).
+    fn closed(self: &Arc<Self>, session: &str) {
+        let generation = match self.ending.lock().unwrap().get_mut(session) {
+            Some(g) => {
+                *g += 1;
+                *g
+            }
+            None => return,
+        };
+        let (host, session) = (self.clone(), session.to_owned());
+        std::thread::spawn(move || {
+            std::thread::sleep(RELEASE_GRACE);
+            // Both locks held through the send: a hello can't slip in between the check and the end.
+            let clients = host.clients.lock().unwrap();
+            let mut ending = host.ending.lock().unwrap();
+            if ending.get(&session) == Some(&generation) && !clients.values().any(|c| c.session == session) {
+                ending.remove(&session);
+                host.to_extension(&json!({"id": host.id(), "method": "session.end", "params": {}, "session": session}));
+            }
+        });
     }
 
     fn drop_client(&self, client: u64) {
@@ -271,7 +314,8 @@ impl Host {
         None
     }
 
-    fn hello(&self, req: &Value) -> Result<(String, Value), Value> {
+    /// The session and whether it asked for `release_on_close`, or the error to send.
+    fn hello(&self, req: &Value) -> Result<(String, bool, Value), Value> {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
         if method != "hello" {
@@ -288,7 +332,8 @@ impl Host {
             "identity": self.identity,
             "policy": self.policy,
         });
-        Ok((session.to_owned(), json!({"id": id, "result": result})))
+        let release = req.pointer("/params/release_on_close").and_then(Value::as_bool).unwrap_or(false);
+        Ok((session.to_owned(), release, json!({"id": id, "result": result})))
     }
 }
 
@@ -358,6 +403,7 @@ pub fn run() -> Result<(), String> {
         out: Mutex::new(out),
         pending: Mutex::new(HashMap::new()),
         clients: Mutex::new(HashMap::new()),
+        ending: Mutex::new(HashMap::new()),
         connections: AtomicUsize::new(0),
         next_id: AtomicU64::new(next),
         seq: AtomicU64::new(0),
@@ -515,16 +561,20 @@ fn accept(host: Arc<Host>, listener: UnixListener) {
         let client = next.fetch_add(1, Ordering::Relaxed);
         let host = host.clone();
         std::thread::spawn(move || {
-            serve(&host, client, stream);
+            let end = serve(&host, client, stream);
             host.drop_client(client);
             host.connections.fetch_sub(1, Ordering::Relaxed);
+            if let Some(session) = end {
+                host.closed(&session);
+            }
         });
     }
 }
 
-/// One client connection: hello (within HELLO_WAIT), then requests until it closes.
-fn serve(host: &Host, client: u64, stream: UnixStream) {
-    let (Ok(read_half), Ok(write_half)) = (stream.try_clone(), stream.try_clone()) else { return };
+/// One client connection: hello (within HELLO_WAIT), then requests until it closes. Returns the session if
+/// the client closed it; not if the host dropped it (too slow), so a live agent that reconnects keeps its tabs.
+fn serve(host: &Host, client: u64, stream: UnixStream) -> Option<String> {
+    let (Ok(read_half), Ok(write_half)) = (stream.try_clone(), stream.try_clone()) else { return None };
     let mut reader = BufReader::new(read_half);
     let (out, rx) = Outbox::new(write_half);
     out.writer(rx);
@@ -554,8 +604,9 @@ fn serve(host: &Host, client: u64, stream: UnixStream) {
         } else {
             match &session {
                 None => match host.hello(&req) {
-                    Ok((s, reply)) => {
+                    Ok((s, release, reply)) => {
                         let _ = stream.set_read_timeout(None);
+                        host.arrived(&s, release);
                         host.clients.lock().unwrap().insert(client, Client { session: s.clone(), out: out.clone() });
                         session = Some(s);
                         Some(reply)
@@ -573,6 +624,7 @@ fn serve(host: &Host, client: u64, stream: UnixStream) {
         }
     }
     out.close();
+    session.filter(|_| !out.dropped.load(Ordering::SeqCst))
 }
 
 #[cfg(target_os = "linux")]

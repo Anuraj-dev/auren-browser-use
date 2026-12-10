@@ -5,6 +5,7 @@
 import { fail } from "./errors";
 import { allows } from "./policy";
 import { emit } from "./link";
+import { inTab } from "./queue";
 
 export type How = "opened" | "claimed";
 export interface Hold { session: string; how: How; opened_by?: string }
@@ -115,6 +116,19 @@ export async function release(session: string, tab: number) {
   holds.delete(tab);
   await save();
   return {};
+}
+
+/** The session is gone (its agent exited): every tab it held goes back to the user, after any running action.
+ * `letGo` (the detach) runs in the same queue step as the release, so nothing can attach in between. */
+export async function endSession(session: string, letGo: (tab: number) => Promise<unknown>) {
+  const mine = heldBy(session).map((h) => h.tab);
+  await Promise.all(mine.map((tab) => inTab(tab, async () => {
+    if (holds.get(tab)?.session !== session) return;
+    await letGo(tab);
+    holds.delete(tab);
+  })));
+  await save();
+  return { released: mine };
 }
 
 export async function close(session: string, tab: number) {

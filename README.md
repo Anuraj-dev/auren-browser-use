@@ -65,7 +65,8 @@ abu end-turn                             # detach the debugger so the "started d
 
 Tabs belong to a **session** (`-s`, default `cli`): a session can act only in tabs it opened or claimed
 (`abu claim <tab>`, which also works for tabs in app windows), and it can close only tabs it opened. abu never
-closes a user's tab.
+closes a user's tab. Each agent's `abu mcp` gets a session of its own (like `claude-code-3f9a1c07`), so agents
+running side by side never touch each other's tabs; when an agent exits, its tabs stay open and become yours.
 
 ### For agents (MCP)
 

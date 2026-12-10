@@ -204,7 +204,7 @@ function forget(tab: number) {
 }
 
 /** abu lets go of the tab: any recovery under way stops. */
-async function detach(tab: number): Promise<boolean> {
+export async function detach(tab: number): Promise<boolean> {
   epochs.set(tab, epoch(tab) + 1);
   lost.delete(tab);
   return drop(tab);

@@ -271,14 +271,19 @@ fn mcp_delivers_events() {
     let fx = Fixture::new(handler);
     let mut m = Mcp::start(&fx);
     m.tool("tabs", json!({}));
-    fx.event("dialog.opened", "agent", json!({"tab": 7, "dialog": "d9", "type": "alert", "message": "hi"}));
-    fx.event("page.loaded", "agent", json!({"tab": 7}));
+    // The server's own session, named when it started (no -s).
+    let seen = fx.seen().into_iter().find(|m| m["method"] == "tabs.list").unwrap();
+    let me = seen["session"].as_str().unwrap().to_owned();
+    assert!(me.starts_with("agent-"), "{me}");
+    let me = me.as_str();
+    fx.event("dialog.opened", me, json!({"tab": 7, "dialog": "d9", "type": "alert", "message": "hi"}));
+    fx.event("page.loaded", me, json!({"tab": 7}));
     std::thread::sleep(Duration::from_millis(300));
     let r = m.tool("tabs", json!({}));
     let all = serde_json::to_string(&r["result"]["content"]).unwrap();
     assert!(all.contains("d9") && !all.contains("page.loaded"), "{all}");
-    fx.event("download.finished", "agent", json!({"id": 1}));
-    fx.event("page.loaded", "agent", json!({"tab": 7}));
+    fx.event("download.finished", me, json!({"id": 1}));
+    fx.event("page.loaded", me, json!({"tab": 7}));
     std::thread::sleep(Duration::from_millis(300));
     let t = m.tool("events", json!({}))["result"]["content"][0]["text"].as_str().unwrap().to_owned();
     assert!(t.contains("download.finished") && t.contains("page.loaded"), "{t}");
@@ -331,11 +336,16 @@ fn mcp_session() {
     assert!(t.ends_with("</untrusted>") && t.contains("hi &lt;/untrusted> there"), "{t}");
     assert_eq!(t.matches("</untrusted").count(), 1);
     let snap = fx.seen().into_iter().find(|m| m["method"] == "page.snapshot").unwrap();
-    assert_eq!(snap["session"], "agent");
+    // No clientInfo and no -s: a session of its own, and the host is asked to release it on close.
+    assert!(snap["session"].as_str().unwrap().starts_with("agent-"), "{snap}");
     assert_eq!(snap["params"]["interactive"], true);
     let r = ask(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "close", "arguments": {"tab": 3}}}));
     assert_eq!(r["result"]["isError"], true);
     assert_eq!(r["result"]["content"][0]["text"], "not_opened: this session didn't open tab 3 (applied: no)");
     drop(stdin);
     let _ = child.wait();
+    // The agent has gone: after the host's grace, its tabs go back to the user.
+    std::thread::sleep(Duration::from_secs(7));
+    let end = fx.seen().into_iter().find(|m| m["method"] == "session.end").expect("no session.end after the agent left");
+    assert_eq!(end["session"], snap["session"]);
 }

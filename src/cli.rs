@@ -19,7 +19,7 @@ pub struct Opts {
     /// Exact connection key (see `abu ls`)
     #[arg(long, global = true)]
     pub key: Option<String>,
-    /// Session that holds tabs (default: cli, or agent for `mcp`)
+    /// Session that holds tabs (default: cli; `mcp` gets one of its own per agent, like claude-code-3f9a1c07)
     #[arg(short, long, global = true)]
     pub session: Option<String>,
     /// Print raw JSON results

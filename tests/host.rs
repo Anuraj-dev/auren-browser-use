@@ -577,3 +577,89 @@ fn bad_config_stops_the_host_before_probing() {
     assert!(matches!(ext.frames.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected)));
     assert!(sb.abu_files("sock").is_empty());
 }
+
+#[test]
+fn an_agent_session_ends_only_when_it_stays_gone() {
+    let sb = Sandbox::new();
+    let (mut ext, _) = Ext::start(&sb);
+    let open = |s: &str, release: bool| {
+        let mut c = Client::connect(&sb);
+        let r = c.call(json!({"id": "h", "method": "hello", "params": {"session": s, "release_on_close": release}}));
+        assert!(r.get("result").is_some(), "hello failed: {r}");
+        c
+    };
+    let sleep = |s: f32| std::thread::sleep(Duration::from_secs_f32(s));
+    // The next frame that isn't the host's keepalive ping, within `wait`.
+    let next = |ext: &mut Ext, wait: Duration| -> Option<Value> {
+        let end = Instant::now() + wait;
+        loop {
+            let v = ext.frames.recv_timeout(end.saturating_duration_since(Instant::now())).ok()?;
+            if v["method"] != "ping" {
+                return Some(v);
+            }
+            ext.reply(&v, json!({}));
+        }
+    };
+    let quiet = |ext: &mut Ext| assert_eq!(next(ext, Duration::from_millis(300)), None);
+    let expect_end = |ext: &mut Ext, s: &str| {
+        let end = next(ext, Duration::from_secs(8)).expect("no session.end");
+        assert_eq!((end["method"].as_str(), end["session"].as_str()), (Some("session.end"), Some(s)), "{end}");
+        ext.reply(&end, json!({"released": []}));
+    };
+    // A client can't end a session itself.
+    let mut c = open("cli", false);
+    assert_eq!(code(&c.call(json!({"id": 1, "method": "session.end", "params": {}}))), "unknown_method");
+    drop(c);
+
+    // Gone, back after 1 s, gone again at 4 s: the first timer is stale, so the end comes 5 s after the
+    // second close, not at 5 s. A plain client never ends its session.
+    drop(open("a", true));
+    sleep(1.0);
+    let a = open("a", true);
+    drop(open("auren", false));
+    sleep(3.0);
+    drop(a);
+    sleep(3.0); // 7 s in: past the first timer
+    quiet(&mut ext);
+    expect_end(&mut ext, "a");
+    quiet(&mut ext);
+
+    // An agent and a plain connection share a name: the end waits for the last of them, whichever kind.
+    let b = open("b", true);
+    let plain = open("b", false);
+    drop(b);
+    sleep(6.0);
+    quiet(&mut ext);
+    drop(plain);
+    expect_end(&mut ext, "b");
+    quiet(&mut ext);
+}
+
+#[test]
+fn a_slow_agent_dropped_by_the_host_keeps_its_session() {
+    let sb = Sandbox::new();
+    let (mut ext, _) = Ext::start(&sb);
+    let mut c = Client::connect(&sb);
+    let r = c.call(json!({"id": "h", "method": "hello", "params": {"session": "slow", "release_on_close": true}}));
+    assert!(r.get("result").is_some(), "hello failed: {r}");
+    // The client reads nothing while its events pile up, until the host shuts it out.
+    let pad = "x".repeat(16 * 1024);
+    for _ in 0..600 {
+        ext.send(&json!({"event": "page.changed", "session": "slow", "params": {"pad": pad}}));
+    }
+    std::thread::sleep(Duration::from_secs(7));
+    loop {
+        match ext.frames.recv_timeout(Duration::from_millis(300)) {
+            Ok(v) if v["method"] == "ping" => ext.reply(&v, json!({})),
+            Ok(v) => panic!("the host ended a session it dropped itself: {v}"),
+            Err(_) => break,
+        }
+    }
+    // It was really dropped: reading on, the stream ends.
+    c.w.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut n = 0;
+    while c.next_line().is_some() {
+        n += 1;
+    }
+    assert!(n < 600, "the host never dropped the slow client");
+}

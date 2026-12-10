@@ -116,6 +116,7 @@ print(b.call("page.snapshot", tab=tab, interactive=True)["snapshot"])
 
 ```sh
 cargo test -j2                                    # unit, host and CLI tests (fake extension)
+(cd extension && npm test)                        # extension logic a browser can't be driven into (the user's Cancel)
 python3 -m unittest discover -s tests/e2e -v      # end to end in a throwaway Chromium
 ```
 

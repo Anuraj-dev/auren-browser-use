@@ -220,9 +220,11 @@ async function drop(tab: number): Promise<boolean> {
 
 /**
  * A barrier: queues a detach behind the work on every tab of the session's turn, all at once (so a request
- * that arrives later, on any of those tabs, runs after it), then waits for them.
+ * that arrives later, on any of those tabs, runs after it), then waits for them. The user's Cancel on those
+ * tabs is cleared too, unless `keepCancel`: an end-of-turn reset must not wipe a Cancel that arrived a moment
+ * before it, whose event the client may not have handled yet.
  */
-export async function turnEnd(session: string) {
+export async function turnEnd(session: string, keepCancel = false) {
   const tabs = [...(turns.get(session) ?? [])];
   turns.delete(session);
   const results = await Promise.all(tabs.map((tab) =>
@@ -232,7 +234,7 @@ export async function turnEnd(session: string) {
       return detach(tab);
     }).catch(() => false)));
   let changed = false;
-  for (const tab of [...cancelled]) if (sessionOf(tab) === session || tabs.includes(tab)) changed = cancelled.delete(tab) || changed;
+  if (!keepCancel) for (const tab of [...cancelled]) if (sessionOf(tab) === session || tabs.includes(tab)) changed = cancelled.delete(tab) || changed;
   if (changed) await journal();
   return { detached: tabs.filter((_, i) => results[i]) };
 }

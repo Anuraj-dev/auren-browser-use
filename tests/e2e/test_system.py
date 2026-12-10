@@ -86,6 +86,23 @@ class Debugger(unittest.TestCase):
             self.assertIn(tab, b.c.call("status")["attached"])
             b.c.call("tabs.close", tab=tab)
 
+    def test_turn_end_keep_cancel(self):
+        # keep_cancel only changes what happens to the user's Cancel (extension/test/turn-end.test.mjs): the
+        # debugger is let go as usual, and the flag is checked.
+        with Browser() as b:
+            tab = b.c.call("tabs.open", url=b.url("click.html"))["tab"]
+            wait_event(b.c, "page.loaded")
+            b.c.call("page.snapshot", tab=tab)
+            self.assertEqual(b.c.call("turn.end", keep_cancel=True), {"detached": [tab]})
+            self.assertNotIn(tab, b.c.call("status")["attached"])
+            for bad in ("yes", 1, None):
+                with self.assertRaises(abu_client.AbuError) as cm:
+                    b.c.call("turn.end", keep_cancel=bad)
+                self.assertEqual(cm.exception.code, "bad_request")
+            self.assertEqual(b.c.call("turn.end", keep_cancel=False), {"detached": []})
+            b.c.call("page.snapshot", tab=tab)            # not cancelled: the next turn attaches again
+            b.c.call("tabs.close", tab=tab)
+
     def test_idle_detach(self):
         with Browser(config="idle_detach = 2\n") as b:
             self.assertEqual(b.c.hello["policy"]["idle_detach"], 2)

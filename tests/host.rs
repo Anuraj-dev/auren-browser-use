@@ -357,6 +357,13 @@ fn relay_rewrites_ids_and_adds_session() {
     let r = c.recv();
     assert_eq!(r, json!({"id": "a1", "result": {"tabs": []}}));
 
+    // Params pass through untouched, whatever the method knows of them (turn.end's keep_cancel).
+    c.send(&json!({"id": "t1", "method": "turn.end", "params": {"keep_cancel": true}}));
+    let req = ext.recv();
+    assert_eq!((req["method"].as_str(), &req["params"]), (Some("turn.end"), &json!({"keep_cancel": true})));
+    ext.reply(&req, json!({"detached": []}));
+    assert_eq!(c.recv(), json!({"id": "t1", "result": {"detached": []}}));
+
     // An error comes back the same way, under the client's id.
     c.send(&json!({"id": 9, "method": "page.snapshot", "params": {"tab": 1}}));
     let req = ext.recv();

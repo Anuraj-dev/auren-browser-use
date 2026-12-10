@@ -9,6 +9,9 @@
 
 Protocol: docs/protocol.md. Results that carry page text say `untrusted: True`: wrap that text before a
 model sees it. A request that may have acted is never retried here (see AbuError.applied).
+
+`b.call("turn.end", keep_cancel=True)` ends the turn but leaves a Cancel the user just pressed on the
+"started debugging" bar in place (the tab keeps refusing with user_cancelled until a turn.end without it).
 """
 
 from __future__ import annotations

@@ -62,7 +62,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
 | `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer` |
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
-| `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
+| `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` (one without `keep_cancel`) |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
 | `extension_frame` | another extension has a frame in the page, and Chrome doesn't let abu debug a page while it does (abu retries for ~3 s first; `error.data.detail` has Chrome's words). Password managers show one while a form field has focus; `page.navigate` still works |
 | `timeout` | the action didn't finish in time |
@@ -84,12 +84,17 @@ Every page and input method takes `tab` (a Chrome tab id) and needs the tab held
 **`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [{tab, how}]}}`.
 `file_access`: whether "Allow access to file URLs" is on (uploads need it).
 
-**`turn.end`** → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
+**`turn.end`** `{keep_cancel?: false}` → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
 tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
 included, unless another session holds the tab now: its attachment is that session's), resets focus
 emulation and interception, and clears `user_cancelled`. Detaching goes through each tab's queue, so it never
 cuts into another session's action. Requests sent after it start
 the next turn. Also happens by itself after `idle_detach` seconds without page work (default 30).
+
+`keep_cancel: true` does everything except clear `user_cancelled`: for a reset at the end of a turn that must
+not wipe a Cancel the user pressed a moment before it, when the client hasn't yet handled the
+`debugger.detached` event. The Cancel then stays until a `turn.end` without `keep_cancel`. A value that isn't
+`true` or `false` is `bad_request`.
 
 ### Tabs
 

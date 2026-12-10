@@ -37,8 +37,9 @@ function modifierBits(list: unknown): number {
 // --- click -------------------------------------------------------------------------------------------
 
 const CLICK_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "auxclick", "dblclick", "contextmenu"];
-// keyup is left out: after Tab or Enter the focus is rightly somewhere else when the key comes up
-const KEY_EVENTS = ["keydown", "keypress", "beforeinput"];
+// keyup is there only to stop the release of a stopped press (element.ts, ARM). It is never judged: after Tab or
+// Enter the focus is rightly somewhere else when the key comes up.
+const KEY_EVENTS = ["keydown", "keypress", "beforeinput", "keyup"];
 
 function clickOptions(p: P) {
   const button = p.button ?? "left";
@@ -350,6 +351,12 @@ const rewritten = (e: unknown): never => {
   throw e;
 };
 
+/** A failed `submit` where abu knows the Enter never reached the page says so: the text is in, unsent. */
+const unpressed = (e: unknown): never => {
+  if (e instanceof AbuError) throw new AbuError(e.code, e.message, e.applied, { ...(e.data as object), enter: "not_pressed" });
+  throw e;
+};
+
 export function type(tab: number, session: string, p: P) {
   if (typeof p.text !== "string") fail("bad_request", "input.type needs text");
   const text: string = p.text, replace = p.replace !== false, submit = p.submit === true;
@@ -420,16 +427,24 @@ export function type(tab: number, session: string, p: P) {
       const result: Record<string, unknown> = { check: got.r };
       if (got.r === "differs" && !secret) result.value = got.now!.slice(0, 4000);
       if (submit && got.r === "ok") {
-        if ((await focusOf(true)) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
-        await focusGate();
         // The page's handlers may have changed the text since the read-back (the `change` the read-back fires,
         // a debounced `input` handler): Enter goes out only while the field holds what was read. It is read again
         // here, and in the page at the key itself (element.ts, ARM), so no handler runs in between.
-        const enter = await el.arm(tab, session, t, { field: p.ref, value: got.now }, { types: KEY_EVENTS, focus: true }).catch(rewritten);
+        const enter = await (async () => {
+          if ((await focusOf(true)) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
+          await focusGate();
+          return el.arm(tab, session, t, { field: p.ref, value: got.now }, { types: KEY_EVENTS, focus: true }).catch(rewritten);
+        })().catch(unpressed);
         try {
           if (await pressKey(tab, parseKeys("Enter"))) {
-            await keysLanded(armed, hadExpect);
-            await keysLanded(enter, true);
+            try {
+              await keysLanded(armed, hadExpect);
+              await keysLanded(enter, true);
+            } catch (e) {
+              // either watch may be the one that stopped the key-down itself
+              if ([await armed.state(), await enter.state()].some((d) => d?.cut.includes("Enter"))) unpressed(e);
+              throw e;
+            }
           }
         } finally {
           void enter.off();

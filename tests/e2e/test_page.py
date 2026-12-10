@@ -235,6 +235,7 @@ class Page(unittest.TestCase):
         e = self.fails("expect_failed", "input.type", tab=tab, ref=msg, text=":smile: hi", submit=True)
         self.assertEqual((e.applied, e.data["guard"]), ("unknown", "value"))        # the text went in, the Enter didn't
         self.assertIn("rewrote", e.message)
+        self.assertEqual(e.data.get("enter"), "not_pressed")
         self.assertEqual(self.eval(tab, "sent.textContent + '|' + msg.value"), "|😄 hi")
         # Text the page leaves alone still goes: same page, same flow.
         self.assertEqual(self.c.call("input.type", tab=tab, ref=msg, text="all good", submit=True)["check"], "ok")
@@ -256,6 +257,22 @@ class Page(unittest.TestCase):
                 e = self.fails("expect_failed", "input.press", tab=tab, keys="Shift+Enter", expect={"field": draft, "value": "typed"}, **keys)
                 self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
                 self.assertEqual(self.eval(tab, "sent2.textContent + '|' + draft.value"), "|rewritten")
+                self.assertEqual(self.eval(tab, "released.textContent"), "")   # nor the release of the stopped key
+
+        # A composer that sends and clears on the key-down: the release reaches it, and nothing counts as changed.
+        chat = ref(text, "textbox", "Chat")
+        self.c.call("input.type", tab=tab, ref=chat, text="hello")
+        self.c.call("input.press", tab=tab, ref=chat, keys="Enter", expect={"field": chat, "value": "hello"})
+        self.assertEqual(self.eval(tab, "sent3.textContent + '|' + chat.value + '|' + released.textContent"), "Sent: hello||chat ")
+
+        # With submit, `enter` says when the Enter never reached the page. Stopped at the key-down: it says so.
+        with self.subTest("key-down stopped"):
+            e = self.fails("expect_failed", "input.type", tab=tab, ref=ref(text, "textbox", "Captured"), text="typed", submit=True)
+            self.assertEqual((e.applied, e.data["guard"], e.data.get("enter")), ("unknown", "changed", "not_pressed"))
+        # The page got the key-down and changed the field in it: only what followed was stopped, so it doesn't.
+        e = self.fails("expect_failed", "input.type", tab=tab, ref=ref(text, "textbox", "Late"), text="typed", submit=True)
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        self.assertNotIn("enter", e.data)
 
     # --- keys, wheel, selects ---
 
@@ -378,6 +395,21 @@ class Page(unittest.TestCase):
                        expect={"field": ref(text, "textbox", "Search or start a new chat"), "same_form": True})
         self.assertEqual(e.data["guard"], "same_form")
         self.assertNotIn("text fields", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
+    def test_same_form_is_about_the_guarded_field(self):
+        # One showing text field in the form isn't enough: it has to be the guarded one.
+        tab, s = self.open("composer-drafts.html")
+        text = s["snapshot"]
+        with self.subTest("swapped as the pointer arrives, after every check"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                           expect={"field": ref(text, "textbox", "Draft A"), "value": "on my way", "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        with self.subTest("disabled by its fieldset, beside a live field"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Post"),
+                           expect={"field": ref(text, "textbox", "Locked draft"), "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "same_form"))
+            self.assertIn("isn't the one text field", e.message)
         self.assertEqual(self.eval(tab, "sent.textContent"), "")
 
     def test_inspect(self):

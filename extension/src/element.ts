@@ -141,8 +141,8 @@ const canon = s => String(s).replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace
 const TEXT_FIELDS = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox])'
   + ':not([type=radio]):not([type=file]):not([type=image]):not([type=range]):not([type=color]), textarea, '
   + '[contenteditable]:not([contenteditable=false]), [role=textbox]';
-// A text field a person could type into: a disabled or hidden one is no candidate for the message.
-const typable = f => !f.matches(':disabled') && f.checkVisibility({visibilityProperty: true});
+// A text field a person could type into: a disabled, inert or hidden one is no candidate for the message.
+const typable = f => !f.matches(':disabled') && !f.closest('[inert]') && f.checkVisibility({visibilityProperty: true});
 const fields = n => { const all = [...n.querySelectorAll(TEXT_FIELDS)].filter(typable); return all.filter(f => !all.some(g => g !== f && g.contains(f))); };
 const formAround = el => el.form || el.closest('form');
 // The form or composer box an element belongs to (Auren's same_box), only when it holds exactly one text
@@ -164,6 +164,14 @@ const formOf = el => {
   let b = field;
   for (let p = field.parentElement; p && fields(p).length === 1; p = p.parentElement) b = p;
   return b;
+};
+// The guarded field must be that one text field itself: in a form or box whose only field showing is another,
+// the button sends the other one's text.
+const isTheField = field => {
+  const b = formOf(field);
+  if (!b) return false;
+  const only = fields(b)[0] || b; // (none inside: the box is the field)
+  return typable(only) && within(only, box(field));
 };
 `;
 
@@ -312,7 +320,7 @@ const ARM = String.raw`function(field, g) {
     const b = box(field), v = b ? read(b) : null;
     return v !== null && (plain(b) ? v === g.value : canon(v) === canon(g.value));
   };
-  const formOk = () => !g.sameForm || (!!formOf(el) && formOf(el) === formOf(field));
+  const formOk = () => !g.sameForm || (isTheField(field) && formOf(el) === formOf(field));
   const urlOk = () => g.url == null || location.href === g.url; // (CDP drops null keys: == null)
   // The tab's title is the page's own (or its address, when it has none): the extension checks it against the
   // expected one, and from here on the page's title must stay what it is now.
@@ -323,7 +331,7 @@ const ARM = String.raw`function(field, g) {
   if (!formOk()) return {guard: 'same_form'};
   const f0 = print();
   const holds = () => print() === f0 && urlOk() && titleOk() && valueOk() && formOk();
-  const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, holds};
+  const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, cut: [], holds};
   const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
   // A listener on window doesn't see into closed shadow roots, so the window one asks the innermost closed
   // root (abu holds it) what the pointer is over or where the focus is, and stops a stray event before any
@@ -343,7 +351,11 @@ const ARM = String.raw`function(field, g) {
   const on = (e, i) => {
     // detail 0: a click the browser made itself (Enter submitting a form): the key that caused it was checked
     if (!e.isTrusted || (e.type === 'click' && e.detail === 0)) return;
-    const stop = () => { e.preventDefault(); e.stopImmediatePropagation(); st.blocked++; };
+    const swallow = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    // A key release is never judged or counted (a send clears the box before it). It is only stopped when its
+    // press was, so a composer that sends on release doesn't get it.
+    if (e.type === 'keyup') { if (st.cut.includes(e.code)) swallow(); return; }
+    const stop = () => { swallow(); st.blocked++; if (e.type === 'keydown') st.cut.push(e.code); };
     if (!holds()) { st.changed = true; return stop(); }
     if (i === 0 && roots.length && !reaches(e)) { st.stray++; return stop(); }
     const path = e.composedPath(), inner = i === roots.length, anchor = inner ? el : roots[i].host;
@@ -366,13 +378,14 @@ const ARM = String.raw`function(field, g) {
   });
   const arms = globalThis.__abuArms || (globalThis.__abuArms = {});
   const token = Math.random().toString(36).slice(2);
-  st.off = () => { offs.forEach(off => off()); delete arms[token]; };
-  setTimeout(st.off, 120000);
+  st.off = () => { clearTimeout(timer); offs.forEach(off => off()); delete arms[token]; };
+  const timer = setTimeout(st.off, 120000);
   arms[token] = st;
   return {token};
 }`;
 
-export interface Delivery { down: boolean; up: boolean; click: boolean; keys: number; blocked: number; changed: boolean; stray: number }
+/** `cut`: the keys (DOM codes) whose key-down was stopped, so never reached the page. */
+export interface Delivery { down: boolean; up: boolean; click: boolean; keys: number; blocked: number; changed: boolean; stray: number; cut: string[] }
 
 export interface Armed {
   /** What reached the target so far; null when its document is gone (it navigated). */
@@ -407,30 +420,29 @@ export async function arm(tab: number, session: string, t: Target, expect: Expec
   const token = r.token!;
   const armed: Armed = {
     state: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}'];
-      return s ? {down: s.down, up: s.up, click: s.click, keys: s.keys, blocked: s.blocked, changed: s.changed, stray: s.stray} : null; }`).catch((e) => {
+      return s ? {down: s.down, up: s.up, click: s.click, keys: s.keys, blocked: s.blocked, changed: s.changed, stray: s.stray, cut: s.cut} : null; }`).catch((e) => {
       if (e.code === "dialog_open") throw e;
       return null;
     }),
     off: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}']; if (s) s.off(); }`).then(() => {}, () => {}),
     holds: `(() => { const s = (globalThis.__abuArms || {})['${token}']; return !!s && s.holds(); })()`,
   };
-  if (expect?.title !== undefined && (await tabTitle(tab)) !== expect.title) {
-    await armed.off(); // re-read after arming, like the name below: the page holds to what it shows now
-    guard("title", "the tab's title isn't the expected one");
-  }
-  if (t.ref) {
-    // re-read after arming: what the page shows from here on is held to this by the fingerprint
-    const ax = await send(tab, "Accessibility.getPartialAXTree", { backendNodeId: t.backendNodeId, fetchRelatives: false }).catch(() => null);
-    const n = ax?.nodes?.find((x: any) => x.backendDOMNodeId === t.backendNodeId);
-    const name = n ? await shownName(tab, t, n) : null;
-    if (!n || (n.role?.value ?? "") !== t.role || name !== t.name) {
-      await armed.off();
-      stale();
+  try {
+    if (expect?.title !== undefined) {
+      const title = await tabTitle(tab); // re-read after arming, like the name below: the page holds to what it shows now
+      if (title !== expect.title) guard("title", "the tab's title isn't the expected one", title);
     }
-    if (expect?.name !== undefined && name !== expect.name) {
-      await armed.off();
-      guard("name", "the element's name isn't the expected one", name);
+    if (t.ref) {
+      // re-read after arming: what the page shows from here on is held to this by the fingerprint
+      const ax = await send(tab, "Accessibility.getPartialAXTree", { backendNodeId: t.backendNodeId, fetchRelatives: false }).catch(() => null);
+      const n = ax?.nodes?.find((x: any) => x.backendDOMNodeId === t.backendNodeId);
+      const name = n ? await shownName(tab, t, n) : null;
+      if (!n || (n.role?.value ?? "") !== t.role || name !== t.name) stale();
+      if (expect?.name !== undefined && name !== expect.name) guard("name", "the element's name isn't the expected one", name);
     }
+  } catch (e) {
+    await armed.off(); // nothing will be sent: the page keeps no listeners of this arm
+    throw e;
   }
   return armed;
 }
@@ -550,11 +562,13 @@ export async function checkExpect(tab: number, expect: Expect | undefined, targe
   }
   if (expect.same_form) {
     const [a, b] = [await formId(tab, target!), await formId(tab, field)];
-    if (!a || a !== b) {
+    const together = !!a && a === b;
+    if (!together || !(await callOn<boolean>(tab, field, "function() { return isTheField(this); }"))) {
       // say why: a form with several text fields can't tie its button to one of them
       const n = await callOn<number>(tab, target!, "function() { const f = formAround(this); return f ? fields(f).length : 0; }");
       guard("same_form", n > 1
         ? `the element's form holds ${n} text fields, so it can't be tied to the one field: refused`
+        : together ? "the field isn't the one text field that form or message box shows"
         : "the element and the field don't belong to the same form or message box");
     }
   }

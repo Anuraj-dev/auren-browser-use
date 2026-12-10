@@ -163,10 +163,11 @@ takes an optional `expect`, checked inside the tab's queue right before the inpu
 - `field` + `value`: that field still holds exactly this text;
 - `same_form`: the target and `field` belong together (Auren's `same_box`): the same form, or with no form the
   same composer box (the largest box around the field with no other text field), and that form or box holds
-  exactly one text field. A form with two text fields can't say which one its button sends, so it is refused.
-  Non-text inputs (checkboxes, files, buttons), disabled fields and fields that aren't drawn (`display: none`,
-  `hidden`, `visibility: hidden`) don't count, nor does a text field outside that box, like a search box
-  elsewhere on the page. A field hidden by being moved off screen or made transparent still counts.
+  exactly one text field, which is `field` itself. A form with two text fields can't say which one its button
+  sends, so it is refused. Non-text inputs (checkboxes, files, buttons), disabled or `inert` fields and fields
+  that aren't drawn (`display: none`, `hidden`, `visibility: hidden`) don't count, nor does a text field outside
+  that box, like a search box elsewhere on the page. A field hidden by being moved off screen or made
+  transparent still counts.
 
 Any mismatch fails with `expect_failed` and nothing is sent. `page.inspect` reads the same facts without
 acting (Auren's `label_of`, `field_of`, `value_of`).
@@ -178,12 +179,12 @@ runs between the last check and the event it guards: a page that rewrites the te
 `change` handler can't slip in between. `input.type` with `submit` arms the same listener for its Enter,
 holding the field to the text it read back. What remains:
 
-- A page listener on `window` in the capture phase, registered before abu's, runs first. Whatever it does is
-  seen at the next event, not the one it ran in.
+- A page listener on `window` in the capture phase, registered before abu's, runs first. What it changes at
+  once, abu's check sees and stops the event; but it has had the event itself, and can keep it from abu.
 - A key combination is several events (modifiers first). Each is checked; a handler on one that changes the
   field stops the keys after it, but the ones already sent are sent.
-- Key-up events aren't guarded, and neither is what the page does after a guarded key-down (a form's submit,
-  an async handler).
+- A key-up isn't judged (a send has cleared the box by then); it is stopped only when its key-down was. What
+  the page does after a key-down that passed (a form's submit, an async handler) isn't guarded.
 - A navigation in the milliseconds between the last check and the first event: see HANDOFF.md, Known limits.
 
 ## Input

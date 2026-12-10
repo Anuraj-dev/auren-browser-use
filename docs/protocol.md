@@ -198,11 +198,11 @@ Every input method takes an optional `expect` (all parts optional, checked right
 - `field` + `value`: the field `field` (a ref in the target's frame) holds exactly this text (a rich textbox is
   compared with whitespace and quotes folded). `value` needs `field`.
 - `same_form`: needs a `ref` and `field`. The target and the field share a form or composer box that holds
-  exactly one text field. A form with two text fields is refused (`expect_failed`, `error.data.guard`
-  `same_form`, a message saying so): its button doesn't tell which field it sends. A composer box is the
-  largest box around the field with no other text field. Non-text inputs (checkbox, file, button, hidden
-  type, ...), disabled fields and fields that aren't drawn (`display: none`, `hidden`, `visibility: hidden`)
-  don't count, nor does a text field outside the box (a search box elsewhere on the page).
+  exactly one text field, and `field` is that one. A form with two text fields is refused (`expect_failed`,
+  `error.data.guard` `same_form`, a message saying so): its button doesn't tell which field it sends. A composer
+  box is the largest box around the field with no other text field. Non-text inputs (checkbox, file, button,
+  hidden type, ...), disabled or `inert` fields and fields that aren't drawn (`display: none`, `hidden`,
+  `visibility: hidden`) don't count, nor does a text field outside the box (a search box elsewhere on the page).
 
 A part that doesn't hold fails with `expect_failed`, nothing is sent, and `error.data.guard` names it. The
 parts are checked again inside the page on every input event the target receives: a change after the check
@@ -234,7 +234,13 @@ presses Enter once in that field, only if `check` is `ok` and the field still ho
 read-back fires a `change` event, and the page's handlers (or a debounced one) may rewrite the text, say
 `:smile:` into an emoji. The field is read again right before the Enter and in the page at the key itself;
 if it holds something else, no Enter is sent and the request fails with `expect_failed` (`applied: "unknown"`:
-the text went in). Date, time, month, week, colour and range inputs
+the text went in).
+
+When a `submit` fails and abu knows the Enter never reached the page (it was refused before the key, or its
+key-down was stopped in the page), `error.data.enter` is `"not_pressed"`, whatever the error code. Without that
+key, don't assume either way.
+
+Date, time, month, week, colour and range inputs
 take their value instead, in the field's own format (`2024-12-31`, `13:45`, `2024-12-31T13:45`, `2024-12`,
 `2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`,
 then read back (`differs` with `value` if the page's handlers changed it); a value the field doesn't take is

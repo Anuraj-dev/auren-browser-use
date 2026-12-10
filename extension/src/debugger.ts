@@ -26,6 +26,9 @@ export interface Dialog { id: string; type: string; message: string; default: st
 // "No dialog is showing", and its Page.enable waits for the dialog to close. So abu keeps the attachment while
 // a dialog is open, and a record outlives a lost attachment (`lost`) until the dialog is known to be gone.
 const dialogs = new Map<number, Dialog & { lost: boolean }>();
+// Page work an open dialog held back (a watch to take down after the action that opened the dialog): it runs
+// when the dialog closes. A watch left up would stop the next click as stray.
+const held = new Map<number, (() => Promise<void> | void)[]>();
 const choosers = new Map<string, { tab: number; backendNodeId: number; frameId: string; multiple: boolean }>();
 const generations = new Map<number, number>();
 // Ids stay unique across worker restarts: a late answer to an old worker's dialog can't hit a new one.
@@ -179,7 +182,7 @@ async function connectOnce(tab: number, again = false): Promise<void> {
       // one that doesn't is still blocked by it (not 30 s of waiting, then the same).
       const seen = method === "Page.enable" ? dialogs.get(tab) : undefined;
       await cdp(tab, method, params, seen ? 2_000 : 30_000, 0).catch((e) => (seen && e?.code === "timeout" ? blocked(tab) : Promise.reject(e)));
-      if (seen && dialogs.get(tab) === seen) dialogs.delete(tab);
+      if (seen && dialogs.get(tab) === seen && dialogs.delete(tab)) closed(tab);
       refuseIfCancelled(tab);
       if (!attached.has(tab)) fail("cdp_error", "the debugger went away while attaching", undefined, { method, detail: "detached" });
     }
@@ -275,6 +278,23 @@ export function blocked(tab: number): never {
   );
 }
 
+/** Runs `fn` once no dialog is open in the tab (now, when none is). */
+export function afterDialog(tab: number, fn: () => Promise<void> | void) {
+  if (!dialogs.has(tab)) return void fn();
+  held.set(tab, [...(held.get(tab) ?? []), fn]);
+}
+
+const running = new Map<number, Promise<unknown>>();
+
+/** The tab's dialog is gone: what it held back runs. The answer waits for it (`running`). */
+function closed(tab: number) {
+  const fns = held.get(tab) ?? [];
+  held.delete(tab);
+  if (!fns.length) return;
+  const all = Promise.allSettled(fns.map(async (fn) => fn())).finally(() => running.get(tab) === all && running.delete(tab));
+  running.set(tab, all);
+}
+
 export async function answerDialog(tab: number, dialog: string, accept: boolean, text?: string) {
   const d = dialogs.get(tab);
   if (!d || d.id !== dialog) fail("stale_ref", "that dialog isn't open any more");
@@ -282,17 +302,22 @@ export async function answerDialog(tab: number, dialog: string, accept: boolean,
   const params: Record<string, unknown> = { accept: Boolean(accept) };
   if (typeof text === "string") params.promptText = text;
   // Only this record: the page may open its next dialog before the answer's reply arrives.
-  const done = () => dialogs.get(tab) === d && dialogs.delete(tab);
+  // The answer returns once what the dialog held back has run (here or on Page.javascriptDialogClosed, whichever
+  // came first): the next action finds the page as it should.
+  const done = async () => {
+    if (dialogs.get(tab) === d && dialogs.delete(tab)) closed(tab);
+    await running.get(tab);
+  };
   try {
     await cdp(tab, "Page.handleJavaScriptDialog", params);
   } catch (e) {
     if (e instanceof AbuError && /no dialog is showing/i.test(String((e.data as any)?.detail))) {
-      done();
+      await done();
       fail("stale_ref", "that dialog isn't open any more");
     }
     throw e;
   }
-  done();
+  await done();
 }
 
 export function chooser(id: string, tab: number) {
@@ -323,6 +348,8 @@ export function watch() {
   chrome.tabs.onRemoved.addListener((tab) => {
     forget(tab);
     dialogs.delete(tab);
+    held.delete(tab);
+    running.delete(tab);
     lost.delete(tab);
     if (attached.delete(tab) || cancelled.delete(tab)) void journal();
   });
@@ -335,7 +362,7 @@ export function watch() {
       dialogs.set(tab, { id, type: params.type, message: params.message ?? "", default: params.defaultPrompt ?? "", lost: false });
       if (holder) emit("dialog.opened", { tab, dialog: id, type: params.type, message: params.message, default: params.defaultPrompt ?? "", untrusted: true }, holder);
     } else if (method === "Page.javascriptDialogClosed") {
-      dialogs.delete(tab);
+      if (dialogs.delete(tab)) closed(tab);
     } else if (method === "Page.fileChooserOpened") {
       const id = nextId("c");
       for (const [k, c] of choosers) if (c.tab === tab) choosers.delete(k); // one open chooser per tab

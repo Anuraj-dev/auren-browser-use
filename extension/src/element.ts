@@ -3,7 +3,7 @@
  * world (page code can't see or touch it), aiming a click, and the `expect` guards.
  */
 import { fail } from "./errors";
-import { blocked, cdp, generation, openDialog } from "./debugger";
+import { afterDialog, blocked, cdp, generation, openDialog } from "./debugger";
 import { allows } from "./policy";
 import * as refs from "./refs";
 import { sessionOf } from "./tabs";
@@ -459,7 +459,11 @@ export async function arm(tab: number, session: string, t: Target, expect: Expec
       if (e.code === "dialog_open") throw e;
       return null;
     }),
-    off: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}']; if (s) s.off(); }`).then(() => {}, () => {}),
+    // A dialog the action opened keeps the page from answering: the watch comes down once it closes.
+    off: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}']; if (s) s.off(); }`).then(
+      () => {},
+      (e) => void (e?.code === "dialog_open" && afterDialog(tab, () => armed.off())),
+    ),
     holds: `(() => { const s = (globalThis.__abuArms || {})['${token}']; return !!s && s.holds(); })()`,
   };
   if (t.ref) {

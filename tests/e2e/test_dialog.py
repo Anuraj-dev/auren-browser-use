@@ -46,6 +46,22 @@ class Dialogs(unittest.TestCase):
             gone = until(lambda: int(tab) not in json.loads(run("status").stdout)["attached"], 8)
             self.assertTrue(gone, "the idle detach didn't resume once the dialog was answered")
 
+    def test_the_click_after_an_answered_dialog_lands(self):
+        # The watch over the click that opened the dialog can't come down while the dialog blocks the page; left up,
+        # it would stop the next click on anything else as stray.
+        with Browser() as b:
+            c = b.c
+            tab = c.call("tabs.open", url=b.url("dialog.html"))["tab"]
+            text = until(lambda: "Alert" in (s := c.call("page.snapshot", tab=tab)["snapshot"]) and s)
+            for _ in range(2):
+                r = c.call("input.click", tab=tab, ref=ref(text, "button", "Alert"))
+                self.assertTrue(r["delivered"])
+                c.call("dialog.answer", tab=tab, dialog=r["dialog"]["id"], accept=True)
+                r = c.call("input.click", tab=tab, ref=ref(text, "button", "Name"))
+                self.assertTrue(r["delivered"], r)
+                self.assertEqual(r["dialog"]["type"], "prompt")
+                c.call("dialog.answer", tab=tab, dialog=r["dialog"]["id"], accept=False)
+
     def test_turn_end_keeps_an_open_dialog_answerable(self):
         with Browser() as b:
             c = b.c

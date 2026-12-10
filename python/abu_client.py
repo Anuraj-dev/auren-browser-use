@@ -215,6 +215,11 @@ class Connection:
             raise AbuError(e.get("code", "internal"), e.get("message", ""), e.get("applied"), e.get("data"))
         return msg["result"]
 
+    @property
+    def closed(self) -> bool:
+        """True once the host has hung up on this connection (the browser went away): calls raise NotConnected."""
+        return self._closed
+
     def next_event(self, timeout: float | None = None) -> dict | None:
         """The next pushed event (None when the connection closed); raises queue.Empty on timeout."""
         return self.events.get(timeout=timeout)

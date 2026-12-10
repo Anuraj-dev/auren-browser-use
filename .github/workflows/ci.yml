@@ -89,5 +89,5 @@ jobs:
         working-directory: tests/e2e
         run: >
           python3 -m unittest -v
-          test_bench test_page test_tabs
+          test_bench test_page test_tabs test_client
           test_system.Safety test_system.Debugger test_system.Focus test_system.Cli test_system.Mcp

@@ -102,9 +102,12 @@ dialog open can answer it. It's detached `idle_detach` seconds after the dialog 
 **`tabs.open`** `{url, active?: false, group?, new_tab?: false}` → `{tab, url, title, group, focus_may_move, reused?,
 loading?, net_error?, untrusted: true}`. First looks for a tab already showing the URL (ignoring the `#fragment`
 and a trailing `/` on the path; scheme and host case-insensitive): one this session holds is returned as it is
-(`reused: "held"`), one nobody holds is claimed (`reused: "claimed"`, as `tabs.claim`), one another session holds
-is skipped. Among several, one the session holds wins, then the active tab, then the most recently used. A reused tab isn't reloaded;
-`active: true` selects it. `new_tab: true` skips the search. Otherwise opens a new tab
+(`reused: "held"`; a tab the session opened also matches the URL it was opened with, so a redirect still
+matches), one nobody holds is claimed (`reused: "claimed"`, as `tabs.claim`), one another session holds is
+skipped, and so is one this session released or the user took back from it (an explicit `tabs.claim` still can).
+Among several, one the session holds wins, then the active tab, then the most recently used. A reused tab isn't
+reloaded unless it shows Chrome's error page or Chrome discarded it; either way the call waits for its load like a
+new tab. `active: true` selects it. `new_tab: true` skips the search. Otherwise opens a new tab
 in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
 as `opened`. Returns once the page has loaded, or after 10 s with `loading: true`. `net_error` (from
 `webNavigation.onErrorOccurred`, e.g. `"net::ERR_CONNECTION_REFUSED"`, `"net::ERR_NAME_NOT_RESOLVED"`): the page
@@ -118,7 +121,7 @@ edits for about a second). Grouping never fails the request.
 **`tabs.claim`** `{tab, group?}` → `{tab, url, title, group, untrusted: true}`. The user's tab (any window type, app
 windows included) becomes the session's to work in. It stays the user's: never closed. It moves into the
 session's tab group (`group` as in `tabs.open`), out of any group the user made; in an app or popup window it
-can't be grouped (`group: null`). `held_by_other` if another session holds it; if this session already does, it
+can't be grouped (`group: null`), and neither can a pinned tab (grouping would unpin it). `held_by_other` if another session holds it; if this session already does, it
 stays where it is unless `group` names another group, which it then moves to.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.

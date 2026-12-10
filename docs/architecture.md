@@ -103,7 +103,8 @@ removes them on exit only if they are still its own (same inode, same instance i
 ## Tabs and ownership
 
 - Every tab in every window type is visible to `tabs.list`.
-- The record is `tabId → {session, how: "opened" | "claimed", opened_by, group}`. `opened_by` is the session that
+- The record is `tabId → {session, how: "opened" | "claimed", opened_by, group, asked}` (`asked`: the URL
+  `tabs.open` was given, normalised, so a redirected page is found again). `opened_by` is the session that
   created the tab and never changes.
 - Rules: a session can act only in tabs it holds. `tabs.claim` on a tab another session holds fails
   (`held_by_other`); claiming a tab you already hold is a no-op and keeps `how`. `tabs.close` closes only tabs
@@ -122,7 +123,8 @@ removes them on exit only if they are still its own (same inode, same instance i
   `opened` by the same session, and a `tab.opened` event says so.
 - Tab groups: every tab a session opens or claims goes into a Chrome tab group in its window, titled by the
   `group` argument or by default the session name without its suffix. A claimed tab moves even out of a
-  group the user made. `chrome.storage.session` keeps `session → title → windowId → groupId`; if that group
+  group the user made. `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId` (one flat key, so no title can collide
+  with an object's built-in keys); if that group
   is gone (the user ungrouped or closed it) a new one is made. Tabs never move across windows, so one title can
   have a group per window. A new group gets a random colour from Chrome's nine, preferring one no other group
   in the window uses. Group creation is serialised so parallel opens share one group. Grouping retries while
@@ -131,7 +133,9 @@ removes them on exit only if they are still its own (same inode, same instance i
   closes a group: when a session ends, its tabs stay open in their groups (only the record is dropped).
   Adopted tabs (below) join the opener's group.
 - `tabs.open` reuses before it opens: a tab already showing the URL that the session holds is returned, one
-  nobody holds is claimed, one another session holds is skipped (`new_tab: true` always opens). Each
+  nobody holds is claimed, one another session holds is skipped (`new_tab: true` always opens). Tabs a session
+  released or the user took back from it are kept in a `returned` record (`tab → sessions`, cleared by an
+  explicit claim or the tab closing) and never claimed again by `open`. Pinned tabs aren't grouped. Each
   candidate is re-checked inside its tab queue, so a lost race falls through to the next one or a new tab.
 - New tabs open in the background (`active: false`) in the last-focused normal window: no window is raised,
   no focus moves. If there is no normal window (only app windows), a normal window is created with

@@ -187,6 +187,72 @@ class Groups(unittest.TestCase):
         self.until(lambda: self.truth(new)["group"] == group, "the new tab in the opener's group")
         self.assertEqual(self.truth(new)["title"], "links")
 
+    def test_a_redirected_page_is_found_by_the_url_it_was_opened_with(self):
+        first = self.open(self.b.url("to-landed?r=1"))
+        self.assertIn("landed", first["url"])
+        before = self.tab_ids()
+        r = self.c.call("tabs.open", url=self.b.url("to-landed?r=1"))
+        self.assertEqual((r["tab"], r.get("reused")), (first["tab"], "held"))
+        self.assertEqual(self.tab_ids(), before, "no new tab")
+
+    def test_a_tab_on_chromes_error_page_is_reloaded_when_reused(self):
+        import functools, http.server, socket, threading
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        url = f"http://127.0.0.1:{port}/blank.html"
+        first = self.open(url)
+        self.assertIn("net_error", first)
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+        handler = functools.partial(Quiet, directory=str(HERE / "pages"))
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        r = self.c.call("tabs.open", url=url)
+        self.assertEqual((r["tab"], r.get("reused")), (first["tab"], "held"))
+        self.assertNotIn("net_error", r)
+        self.assertNotIn("loading", r)
+        self.assertEqual(self.c.call("page.eval", tab=r["tab"], expression="location.href")["value"], url)
+        self.assertTrue(self.c.call("page.eval", tab=r["tab"], expression="!!document.body")["value"])
+
+    def test_a_tab_the_session_let_go_of_is_not_claimed_again_by_open(self):
+        url = self.b.url("blank.html?r=letgo")
+        first = self.open(url)
+        self.c.call("tabs.release", tab=first["tab"])
+        r = self.open(url)
+        self.assertNotEqual(r["tab"], first["tab"], "released: open makes a new tab")
+        self.assertNotIn("reused", r)
+        self.assertIsNone(self.held()[first["tab"]])
+        self.c.call("tabs.claim", tab=first["tab"])                     # an explicit claim still works
+        self.assertEqual(self.held()[first["tab"]]["session"], "e2e")
+        self.c.call("tabs.release", tab=first["tab"])
+
+    def test_a_pinned_tab_is_claimed_but_stays_pinned(self):
+        tab = self.user_tab(self.b.url("blank.html?r=pinned"))
+        self.sw(f"chrome.tabs.update({tab}, {{ pinned: true }}).then(() => 1)")
+        r = self.c.call("tabs.open", url=self.b.url("blank.html?r=pinned"), group="pins")
+        self.assertEqual((r["tab"], r.get("reused")), (tab, "claimed"))
+        self.assertIsNone(r["group"])
+        self.assertTrue(self.sw(f"chrome.tabs.get({tab}).then((t) => t.pinned)"), "still pinned")
+        self.c.call("tabs.release", tab=tab)
+
+    def test_titles_like___proto___stay_per_session(self):
+        other = self.b.new_connection("other-proto")
+        self.addCleanup(other.close)
+        a = self.open(self.b.url("blank.html?p=a"), group="__proto__", new_tab=True)
+        b = other.call("tabs.open", url=self.b.url("blank.html?p=b"), group="fresh title", new_tab=True)
+        self.addCleanup(self.sw, f"chrome.tabs.remove({b['tab']}).catch(() => 0)")
+        self.assertNotEqual(self.truth(a["tab"])["group"], self.truth(b["tab"])["group"])
+        self.assertEqual(self.truth(b["tab"])["title"], "fresh title")
+        c = self.open(self.b.url("blank.html?p=c"), group="constructor", new_tab=True)
+        d = other.call("tabs.open", url=self.b.url("blank.html?p=d"), group="constructor", new_tab=True)
+        self.addCleanup(self.sw, f"chrome.tabs.remove({d['tab']}).catch(() => 0)")
+        self.assertNotEqual(self.truth(c["tab"])["group"], self.truth(d["tab"])["group"], "sessions never share a group")
+
     def test_tabs_stay_open_and_grouped_after_the_session_ends(self):
         p = subprocess.Popen([str(ABU), "mcp"], env=self.b.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True)

@@ -8,27 +8,36 @@ import { emit } from "./link";
 import { inTab } from "./queue";
 
 export type How = "opened" | "claimed";
-/** `group`: the title of the abu tab group the tab was put in. */
-export interface Hold { session: string; how: How; opened_by?: string; group?: string }
+/** `group`: the title of the abu tab group the tab was put in. `asked`: urlKey() of the URL open() was given
+ * for it, so a page that redirected (localhost:3000 → /login) is still found by the URL the agent asks for. */
+export interface Hold { session: string; how: How; opened_by?: string; group?: string; asked?: string }
 export interface Group { title: string; color: string }
 
 let holds = new Map<number, Hold>();
-/** Each session's tab groups: session → title → windowId → groupId. A group can't span windows. */
-let groups: Record<string, Record<string, Record<string, number>>> = {};
+/** Each session's tab groups, keyed `session\ntitle\nwindowId` → groupId (a group can't span windows). One flat
+ * key with newlines in it can never be "__proto__" or "constructor", whatever title the agent picks. */
+let groups: Record<string, number> = {};
+const groupKey = (session: string, title: string, win: number) => `${session}\n${title}\n${win}`;
+/** Tabs each session let go of (released, or the user took them back): open() won't claim them again on its
+ * own; an explicit tabs.claim still can. tab → sessions. */
+let returned: Record<string, string[]> = {};
 let loaded: Promise<void> | null = null;
 
 export function load(): Promise<void> {
-  loaded ??= chrome.storage.session.get(["holds", "groups"]).then(async (v) => {
+  loaded ??= chrome.storage.session.get(["holds", "groups", "returned"]).then(async (v) => {
     const saved = (v.holds ?? {}) as Record<string, Hold>;
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
     holds = new Map(Object.entries(saved).map(([k, h]) => [Number(k), h] as [number, Hold]).filter(([k]) => live.has(k)));
-    groups = (v.groups ?? {}) as typeof groups;
+    const g = (v.groups ?? {}) as Record<string, unknown>;
+    groups = Object.fromEntries(Object.entries(g).filter(([k, id]) => k.includes("\n") && typeof id === "number")) as typeof groups;
+    returned = Object.fromEntries(Object.entries((v.returned ?? {}) as typeof returned).filter(([k]) => live.has(Number(k))));
     badge();
   });
   return loaded;
 }
 
-const save = () => (badge(), chrome.storage.session.set({ holds: Object.fromEntries(holds), groups }));
+const save = () => (badge(), chrome.storage.session.set({ holds: Object.fromEntries(holds), groups, returned }));
+const letGoOf = (tab: number, session: string) => { (returned[tab] ??= []).includes(session) || returned[tab].push(session); };
 
 /** The toolbar icon counts the tabs agents hold, in the cursor's cobalt; no badge when they hold none. */
 export function badge() {
@@ -129,28 +138,65 @@ export function urlKey(url: string): string | null {
 }
 
 /**
- * A tab already showing `url`, so follow-up work doesn't pile up identical tabs: one this session holds, else
- * one nobody holds (claimed here); never one another session holds. Among several, a held one, then the
- * active one, then the most recently used. The tab isn't reloaded. null when there's none (or the claim lost a race).
+ * A tab already showing `url`, so follow-up work doesn't pile up identical tabs: one this session holds
+ * (matched on the URL it shows or the URL it was opened with, so a redirect still matches), else one nobody
+ * holds (claimed here), skipping tabs this session let go of; never one another session holds. Among several, a
+ * held one, then the active one, then the most recently used. A tab on Chrome's error page or one Chrome
+ * discarded is reloaded; otherwise it isn't, and the call waits for its load like a new tab.
+ * null when there's none (or every claim lost a race).
  */
 async function reuse(session: string, url: string, group: unknown) {
   const key = urlKey(url);
   if (!key) return null;
-  const rank = (t: chrome.tabs.Tab) => (holds.get(t.id!) ? 0 : 2) + (t.active ? 0 : 1);
+  const mine = (id: number) => holds.get(id)?.session === session;
+  const shows = (t: chrome.tabs.Tab) => urlKey(t.pendingUrl || t.url || "") === key || (mine(t.id!) && holds.get(t.id!)!.asked === key);
+  const free = (id: number) => { const h = holds.get(id); return h ? h.session === session : !returned[id]?.includes(session); };
+  const rank = (t: chrome.tabs.Tab) => (mine(t.id!) ? 0 : 2) + (t.active ? 0 : 1);
   const tabs = (await chrome.tabs.query({}))
-    .filter((t) => t.id !== undefined && [t.url, t.pendingUrl].some((u) => u && urlKey(u) === key))
-    .filter((t) => { const h = holds.get(t.id!); return !h || h.session === session; })
+    .filter((t) => t.id !== undefined && free(t.id) && shows(t))
     .sort((a, b) => rank(a) - rank(b) || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
   for (const t of tabs) {
-    const how = holds.get(t.id!) ? "held" : "claimed";
-    // a claim waits for the tab's running action, like tabs.claim; the hold is checked again once inside
-    const r = await inTab(t.id!, async () => (holds.get(t.id!)?.session ?? session) === session ? claim(session, t.id!, group) : null)
-      .catch(() => null);
+    const id = t.id!;
+    // like tabs.claim, this waits for the tab's running action; ownership is decided again once inside
+    const r = await inTab(id, async () => {
+      if (!free(id)) return null;
+      const how = holds.has(id) ? "held" : "claimed";
+      const c = await claim(session, id, group);
+      holds.get(id)!.asked = key;
+      await save();
+      return { ...c, reused: how };
+    }).catch(() => null);
     if (!r) continue;
-    const now = await chrome.tabs.get(t.id!).catch(() => t);
-    return { ...r, focus_may_move: false, reused: how, ...(now.status === "complete" ? {} : { loading: true }) };
+    const errors = netErrors();
+    try {
+      const now = await chrome.tabs.get(id).catch(() => null);
+      const frame = await chrome.webNavigation.getFrame({ tabId: id, frameId: 0 }).catch(() => null);
+      if (now?.discarded || now?.status === "unloaded" || frame?.errorOccurred) await reload(id);
+      const done = await settled(id, 10_000).catch(() => false);
+      const t2 = await chrome.tabs.get(id).catch(() => t);
+      const net = errors.of(id);
+      return { ...r, url: t2.url || t2.pendingUrl || r.url, title: t2.title ?? r.title, focus_may_move: false,
+        ...(done ? {} : { loading: true }), ...(net ? { net_error: net } : {}) };
+    } finally {
+      errors.stop();
+    }
   }
   return null;
+}
+
+/** Reloads the tab and waits (up to 2 s) for the reload to start, so settled() doesn't see the old load. */
+async function reload(tab: number) {
+  let on: (id: number, c: { status?: string }) => void = () => {};
+  const started = new Promise<void>((ok) => {
+    on = (id, c) => { if (id === tab && c.status === "loading") ok(); };
+    chrome.tabs.onUpdated.addListener(on);
+  });
+  try {
+    await chrome.tabs.reload(tab);
+    await Promise.race([started, new Promise((r) => setTimeout(r, 2000))]);
+  } finally {
+    chrome.tabs.onUpdated.removeListener(on);
+  }
 }
 
 async function openTab(session: string, url: string, active: boolean, title: string, errors: ReturnType<typeof netErrors>) {
@@ -165,7 +211,7 @@ async function openTab(session: string, url: string, active: boolean, title: str
     tab = w!.tabs![0];
     focusMayMove = true;
   }
-  holds.set(tab.id!, { session, how: "opened", opened_by: session, group: title });
+  holds.set(tab.id!, { session, how: "opened", opened_by: session, group: title, asked: urlKey(url) ?? undefined });
   await save();
   const group = await grouped(session, title, tab.id!);
   const done = await settled(tab.id!, 10_000);
@@ -195,10 +241,11 @@ export async function claim(session: string, tab: number, group?: unknown) {
   const h = holds.get(tab);
   if (h && h.session !== session) fail("held_by_other", "another session holds that tab");
   const title = groupTitle(session, group);
+  if (returned[tab]) { returned[tab] = returned[tab].filter((x) => x !== session); if (!returned[tab].length) delete returned[tab]; }
   const move = !h || (named(group) && h.group !== title);
   if (!h) holds.set(tab, { session, how: "claimed", group: title });
   else if (move) h.group = title;
-  if (move) await save();
+  await save();
   const g = move ? await grouped(session, title, tab) : await groupOf(tab);
   return { tab, url: t.url ?? "", title: t.title ?? "", group: g, untrusted: true };
 }
@@ -253,10 +300,11 @@ function grouped(session: string, title: string, tab: number): Promise<Group | n
 async function group(session: string, title: string, tab: number): Promise<Group | null> {
   const t = await chrome.tabs.get(tab).catch(() => null);
   if (!t) return null;
+  if (t.pinned) return null; // grouping unpins a tab: the user's pinned tab stays pinned, ungrouped
   const w = await chrome.windows.get(t.windowId).catch(() => null);
   if (w?.type !== "normal") return null;
-  const mine = ((groups[session] ??= {})[title] ??= {});
-  const known = mine[t.windowId];
+  const k = groupKey(session, title, t.windowId);
+  const known = groups[k];
   const g = known === undefined ? null : await chrome.tabGroups.get(known).catch(() => null);
   if (g && g.windowId === t.windowId) {
     if (t.groupId !== g.id && (await edit(() => chrome.tabs.group({ groupId: g.id, tabIds: tab }))) === undefined) return null;
@@ -269,7 +317,7 @@ async function group(session: string, title: string, tab: number): Promise<Group
   const pool = free.length ? free : COLORS;
   const color = pool[Math.floor(Math.random() * pool.length)];
   await edit(() => chrome.tabGroups.update(id, { title, color, collapsed: false }));
-  mine[t.windowId] = id;
+  groups[k] = id;
   await save();
   return groupOf(tab);
 }
@@ -277,6 +325,7 @@ async function group(session: string, title: string, tab: number): Promise<Group
 export async function release(session: string, tab: number) {
   await held(tab, session);
   holds.delete(tab);
+  letGoOf(tab, session);
   await save();
   return {};
 }
@@ -290,7 +339,8 @@ export async function endSession(session: string, letGo: (tab: number) => Promis
     await letGo(tab);
     holds.delete(tab);
   })));
-  delete groups[session]; // the groups stay in the window, with their tabs; abu only forgets they were its
+  // the groups stay in the window, with their tabs; abu only forgets they were its
+  for (const k of Object.keys(groups)) if (k.startsWith(`${session}\n`)) delete groups[k];
   await save();
   return { released: mine };
 }
@@ -303,6 +353,7 @@ export function takeBack(tab: number, letGo: (tab: number) => Promise<unknown>) 
     if (!h) return false;
     await letGo(tab);
     holds.delete(tab);
+    letGoOf(tab, h.session);
     await save();
     emit("tab.released", { tab, by: "user" }, h.session);
     return true;
@@ -349,9 +400,10 @@ export function watch() {
   chrome.tabs.onRemoved.addListener(async (tab) => {
     await load();
     const h = holds.get(tab);
-    if (!h) return;
+    if (!h && !returned[tab]) return;
+    delete returned[tab];
     holds.delete(tab);
     await save();
-    emit("tab.closed", { tab }, h.session);
+    if (h) emit("tab.closed", { tab }, h.session);
   });
 }

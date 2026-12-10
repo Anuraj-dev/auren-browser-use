@@ -102,8 +102,8 @@ removes them on exit only if they are still its own (same inode, same instance i
 
 ## Tabs and ownership
 
-- Every tab in every window type is visible to `tabs.list`; tab groups are never used.
-- The record is `tabId → {session, how: "opened" | "claimed", opened_by}`. `opened_by` is the session that
+- Every tab in every window type is visible to `tabs.list`.
+- The record is `tabId → {session, how: "opened" | "claimed", opened_by, group}`. `opened_by` is the session that
   created the tab and never changes.
 - Rules: a session can act only in tabs it holds. `tabs.claim` on a tab another session holds fails
   (`held_by_other`); claiming a tab you already hold is a no-op and keeps `how`. `tabs.close` closes only tabs
@@ -120,6 +120,19 @@ removes them on exit only if they are still its own (same inode, same instance i
   browser restarts (the tabs remain open and usable).
 - A tab opened by a page in a tab the session holds (a `target=_blank` link, `window.open`) is held as
   `opened` by the same session, and a `tab.opened` event says so.
+- Tab groups: every tab a session opens or claims goes into a Chrome tab group in its window, titled by the
+  `group` argument or by default the session name without its suffix. A claimed tab moves even out of a
+  group the user made. `chrome.storage.session` keeps `session → title → windowId → groupId`; if that group
+  is gone (the user ungrouped or closed it) a new one is made. Tabs never move across windows, so one title can
+  have a group per window. A new group gets a random colour from Chrome's nine, preferring one no other group
+  in the window uses. Group creation is serialised so parallel opens share one group. Grouping retries while
+  Chrome refuses edits (a tab being dragged) for about a second, then gives up with `group: null`; it never
+  fails the open or claim, and windows other than normal ones aren't grouped. abu never ungroups and never
+  closes a group: when a session ends, its tabs stay open in their groups (only the record is dropped).
+  Adopted tabs (below) join the opener's group.
+- `tabs.open` reuses before it opens: a tab already showing the URL that the session holds is returned, one
+  nobody holds is claimed, one another session holds is skipped (`new_tab: true` always opens). Each
+  candidate is re-checked inside its tab queue, so a lost race falls through to the next one or a new tab.
 - New tabs open in the background (`active: false`) in the last-focused normal window: no window is raised,
   no focus moves. If there is no normal window (only app windows), a normal window is created with
   `focused: false`; window managers may still focus it, and the result says `focus_may_move: true`. Real

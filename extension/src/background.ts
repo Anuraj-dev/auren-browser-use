@@ -61,9 +61,9 @@ const handlers: Record<string, Handler> = {
     return tabs.endSession(s, debug.detach);
   },
   "tabs.list": () => tabs.list(),
-  "tabs.open": (p, s) => tabs.open(s, p.url, p.active),
+  "tabs.open": (p, s) => tabs.open(s, { url: p.url, active: p.active, group: p.group, new_tab: p.new_tab }),
   // ownership changes wait for the tab's running action, so it never runs under another session's hold
-  "tabs.claim": (p, s) => inTab(p.tab, () => tabs.claim(s, p.tab)),
+  "tabs.claim": (p, s) => inTab(p.tab, () => tabs.claim(s, p.tab, p.group)),
   "tabs.release": (p, s) => inTab(p.tab, () => tabs.release(s, p.tab)),
   "tabs.close": (p, s) => inTab(p.tab, () => tabs.close(s, p.tab)),
   "tabs.activate": (p, s) => tabs.activate(s, p.tab),
@@ -191,7 +191,7 @@ const popup: Record<string, (m: Params) => Promise<unknown>> = {
       name,
       tabs: await Promise.all(held.map(async ({ tab, how }) => {
         const t = await chrome.tabs.get(tab).catch(() => null);
-        return { tab, how, title: t?.title ?? "", url: t?.url || t?.pendingUrl || "", acting: acting.has(tab) };
+        return { tab, how, title: t?.title ?? "", url: t?.url || t?.pendingUrl || "", acting: acting.has(tab), group: await tabs.groupOf(tab) };
       })),
     })));
     return {

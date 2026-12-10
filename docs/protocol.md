@@ -99,16 +99,27 @@ dialog open can answer it. It's detached `idle_detach` seconds after the dialog 
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
 - `held`: `null`, or `{session, how: "opened" | "claimed"}`.
 
-**`tabs.open`** `{url, active?: false}` → `{tab, url, title, focus_may_move, loading?, net_error?, untrusted: true}`. Opens
+**`tabs.open`** `{url, active?: false, group?, new_tab?: false}` → `{tab, url, title, group, focus_may_move, reused?,
+loading?, net_error?, untrusted: true}`. First looks for a tab already showing the URL (ignoring the `#fragment`
+and a trailing `/` on the path; scheme and host case-insensitive): one this session holds is returned as it is
+(`reused: "held"`), one nobody holds is claimed (`reused: "claimed"`, as `tabs.claim`), one another session holds
+is skipped. Among several, one the session holds wins, then the active tab, then the most recently used. A reused tab isn't reloaded;
+`active: true` selects it. `new_tab: true` skips the search. Otherwise opens a new tab
 in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
 as `opened`. Returns once the page has loaded, or after 10 s with `loading: true`. `net_error` (from
 `webNavigation.onErrorOccurred`, e.g. `"net::ERR_CONNECTION_REFUSED"`, `"net::ERR_NAME_NOT_RESOLVED"`): the page
 didn't load and the tab shows Chrome's error page; it is still held, and `page.navigate` can take it elsewhere.
 No HTTP status here: opening doesn't attach the debugger (the next `page.navigate` reports one).
+`group` (string): the title of the Chrome tab group the tab goes in (trimmed, at most 30 characters); without
+it, the session name without its random suffix (`claude-code-3f9a1c07` → `claude-code`). The result's `group` is
+`{title, color}`, or `null` when the tab couldn't be grouped (a non-normal window, or Chrome kept refusing
+edits for about a second). Grouping never fails the request.
 
-**`tabs.claim`** `{tab}` → `{tab, url, title, untrusted: true}`. The user's tab (any window type, app windows
-included) becomes the session's to work in. It stays the user's: never closed. `held_by_other` if another
-session holds it; a no-op if this session already does.
+**`tabs.claim`** `{tab, group?}` → `{tab, url, title, group, untrusted: true}`. The user's tab (any window type, app
+windows included) becomes the session's to work in. It stays the user's: never closed. It moves into the
+session's tab group (`group` as in `tabs.open`), out of any group the user made; in an app or popup window it
+can't be grouped (`group: null`). `held_by_other` if another session holds it; if this session already does, it
+stays where it is unless `group` names another group, which it then moves to.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 

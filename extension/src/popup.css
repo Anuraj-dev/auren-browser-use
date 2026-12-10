@@ -170,6 +170,31 @@ button.primary.danger { background: var(--danger); border-color: var(--danger); 
 .meta { display: flex; gap: 6px; color: var(--soft); font-size: 11.5px; white-space: nowrap; overflow: hidden; }
 .meta > span:first-child:not(.how) { overflow: hidden; text-overflow: ellipsis; }
 .how { color: var(--faint); flex: none; }
+/* the tab's Chrome tab group: its title after a dot in the group's own colour (Chrome's palette) */
+.grp { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex-shrink: 2; }
+.grp::before { content: "·"; margin-right: 6px; }
+.meta > .grp:first-child::before { content: none; }
+.gdot { display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; vertical-align: 0; background: var(--g, var(--faint)); }
+.gdot[data-color="grey"] { --g: #5f6368; }
+.gdot[data-color="blue"] { --g: #1a73e8; }
+.gdot[data-color="red"] { --g: #d93025; }
+.gdot[data-color="yellow"] { --g: #f9ab00; }
+.gdot[data-color="green"] { --g: #188038; }
+.gdot[data-color="pink"] { --g: #d01884; }
+.gdot[data-color="purple"] { --g: #a142f4; }
+.gdot[data-color="cyan"] { --g: #007b83; }
+.gdot[data-color="orange"] { --g: #fa903e; }
+@media (prefers-color-scheme: dark) {
+  .gdot[data-color="grey"] { --g: #dadce0; }
+  .gdot[data-color="blue"] { --g: #8ab4f8; }
+  .gdot[data-color="red"] { --g: #f28b82; }
+  .gdot[data-color="yellow"] { --g: #fdd663; }
+  .gdot[data-color="green"] { --g: #81c995; }
+  .gdot[data-color="pink"] { --g: #ff8bcb; }
+  .gdot[data-color="purple"] { --g: #d7aefb; }
+  .gdot[data-color="cyan"] { --g: #78d9ec; }
+  .gdot[data-color="orange"] { --g: #fcad70; }
+}
 .how::before { content: "·"; margin-right: 6px; }
 .meta > .how:first-child::before { content: none; }
 .tab[data-acting] .how { color: var(--act); }

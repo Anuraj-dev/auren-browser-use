@@ -54,7 +54,7 @@ class Popup(unittest.TestCase):
             self.assertIn("All except 1 blocked", idle)
             self.assertNotIn("Reload to finish updating", idle)   # the host ships this very build
 
-            opened = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]
+            opened = b.c.call("tabs.open", url=b.url("blank.html"), group="flight search")["tab"]
             wait_event(b.c, "page.loaded")
             # the agent's turn keeps the debugger on: the tab shows as acting
             b.c.call("page.snapshot", tab=opened)
@@ -62,6 +62,7 @@ class Popup(unittest.TestCase):
             self.assertIn("Working", busy)
             self.assertIn("e2e", busy)                            # the session
             self.assertIn("acting", busy)
+            self.assertIn("flight search", busy)                  # the tab's group
             self.assertIn("Take over", busy)
 
             [after] = popup(b, {"click": "button.take"}, {"wait": "No agent is using this browser"}, {"text": True})
@@ -87,7 +88,8 @@ class Popup(unittest.TestCase):
             self.assertIn("abu stopped", t)
             self.assertIn("abu doctor", t)
 
-            tab = {"tab": 1, "how": "claimed", "title": "Inbox", "url": "https://mail.example/", "acting": False}
+            tab = {"tab": 1, "how": "claimed", "title": "Inbox", "url": "https://mail.example/", "acting": False,
+                   "group": {"title": "inbox triage", "color": "green"}}
             stale = {**BASE, "about": {**BASE["about"], "build": "0.1.0 build 000000000000"},
                      "sessions": [{"name": "claude-code-3f9a1c07", "tabs": [tab]}]}
             [t, confirm] = popup(b, {"fixture": stale}, {"text": True}, *shots("stale"),
@@ -95,6 +97,7 @@ class Popup(unittest.TestCase):
             self.assertIn("Reload to finish updating", t)
             self.assertIn("Reloading lets go of 1 tab", t)
             self.assertIn("Take back", t)                         # a claimed tab is the user's own
+            self.assertIn("inbox triage", t)
             self.assertIn("Reload and stop agents", confirm, "with agents working, the first click only asks")
 
             files = {**BASE, "file_access": False}

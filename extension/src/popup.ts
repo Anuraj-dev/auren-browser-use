@@ -8,7 +8,7 @@ import type { Policy } from "./policy";
 
 declare const __ABU_BUILD__: string;
 
-interface Tab { tab: number; how: "opened" | "claimed"; title: string; url: string; acting: boolean }
+interface Tab { tab: number; how: "opened" | "claimed"; title: string; url: string; acting: boolean; group?: { title: string; color: string } | null }
 interface State {
   build: string;
   conn: "starting" | "ready" | "missing" | "stopped";
@@ -155,7 +155,9 @@ function row(t: Tab): HTMLElement {
       h("span", { class: "fav-wrap" }, favicon(t.url), t.acting && h("span", { class: "pulse", "aria-hidden": "true" })),
       h("span", { class: "text" },
         h("span", { class: "title" }, title),
-        h("span", { class: "meta" }, host && h("span", {}, host), h("span", { class: "how" }, yours ? "your tab" : "opened by agent")))),
+        h("span", { class: "meta" }, host && h("span", {}, host),
+          t.group && h("span", { class: "grp", title: "Tab group" }, h("span", { class: "gdot", "data-color": t.group.color, "aria-hidden": "true" }), t.group.title || "Unnamed group"),
+          h("span", { class: "how" }, yours ? "your tab" : "opened by agent")))),
     h("button", {
       type: "button", class: "take", "data-key": `take-${t.tab}`, disabled: busy.has(t.tab),
       title: yours ? "Stop the agent using this tab" : "Keep this tab as yours; the agent stops using it",

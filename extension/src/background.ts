@@ -91,10 +91,11 @@ const handlers: Record<string, Handler> = {
   "files.set": onPage(input.setFiles, true),
 };
 
-/** This build, as the manifest's version_name stamps it (see build.mjs). */
+declare const __ABU_BUILD__: string;
+/** This build, as build.mjs stamped it into the code. Not the manifest's version_name: a browser can run an older
+ * service worker under a newer manifest, and abu must then say the extension needs reloading. */
 function build() {
-  const m = chrome.runtime.getManifest();
-  return m.version_name ?? m.version;
+  return __ABU_BUILD__;
 }
 
 const HOST_ONLY = new Set(["identity.probe", "policy.set", "ping"]);

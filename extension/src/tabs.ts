@@ -18,11 +18,19 @@ export function load(): Promise<void> {
     const saved = (v.holds ?? {}) as Record<string, Hold>;
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
     holds = new Map(Object.entries(saved).map(([k, h]) => [Number(k), h] as [number, Hold]).filter(([k]) => live.has(k)));
+    badge();
   });
   return loaded;
 }
 
-const save = () => chrome.storage.session.set({ holds: Object.fromEntries(holds) });
+const save = () => (badge(), chrome.storage.session.set({ holds: Object.fromEntries(holds) }));
+
+/** The toolbar icon counts the tabs agents hold, in the cursor's orange; no badge when they hold none. */
+export function badge() {
+  void chrome.action.setBadgeText({ text: holds.size ? String(holds.size) : "" }).catch(() => {});
+  void chrome.action.setBadgeBackgroundColor({ color: "#D97757" }).catch(() => {});
+  void chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch(() => {});
+}
 
 export const holdOf = (tab: number) => holds.get(tab);
 export const heldBy = (session: string) => [...holds].filter(([, h]) => h.session === session).map(([t, h]) => ({ tab: t, how: h.how }));
@@ -154,6 +162,20 @@ export async function endSession(session: string, letGo: (tab: number) => Promis
   })));
   await save();
   return { released: mine };
+}
+
+/** The user takes the tab back from the popup, whichever session holds it: after its running action, the
+ * debugger lets go and the hold ends. The session hears `tab.released`; the tab is never closed. */
+export function takeBack(tab: number, letGo: (tab: number) => Promise<unknown>) {
+  return inTab(tab, async () => {
+    const h = holds.get(tab);
+    if (!h) return false;
+    await letGo(tab);
+    holds.delete(tab);
+    await save();
+    emit("tab.released", { tab, by: "user" }, h.session);
+    return true;
+  });
 }
 
 export async function close(session: string, tab: number) {

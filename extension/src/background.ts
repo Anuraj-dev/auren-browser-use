@@ -40,6 +40,8 @@ const handlers: Record<string, Handler> = {
       idle_detach: Number(p.idle_detach) || 30,
       cursor: p.cursor !== false,
     } satisfies Policy);
+    about = p.about && typeof p.about === "object" ? p.about : null;
+    conn = "ready";
     return {};
   },
   ping: async () => ({}),
@@ -101,6 +103,12 @@ function build() {
 const HOST_ONLY = new Set(["identity.probe", "policy.set", "ping"]);
 
 let port: chrome.runtime.Port | null = null;
+/** The link to abu as the popup shows it: `missing` when the browser can't find (or may not start) abu, `stopped`
+ * when abu exited; `error` is the browser's own words for the last disconnect. */
+let conn: "starting" | "ready" | "missing" | "stopped" = "starting";
+let error = "";
+/** What the host says about itself in policy.set (docs/protocol.md); kept after a disconnect, for the popup. */
+let about: { abu?: string; build?: string; browser?: string; profile?: string } | null = null;
 let backoff = 1000;
 let retry: ReturnType<typeof setTimeout> | undefined;
 
@@ -151,12 +159,14 @@ function connect() {
     schedule();
     return;
   }
-  port = p;
+  port = p; // `conn` keeps the last failure until policy.set: a retry that fails again doesn't flash "starting"
   setSender((m) => p.postMessage(m));
   p.onMessage.addListener(receive);
   p.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError; // read it so Chrome doesn't log it as unchecked
+    const why = chrome.runtime.lastError?.message ?? ""; // reading it also keeps Chrome from logging it as unchecked
     if (port === p) {
+      conn = /not found|forbidden/i.test(why) ? "missing" : "stopped";
+      error = why;
       port = null;
       setSender(null);
       setPolicy(null); // fail closed until a new host sends its policy
@@ -170,6 +180,40 @@ function schedule() {
   retry = setTimeout(connect, backoff);
   backoff = Math.min(backoff * 2, 60_000);
 }
+
+/** The popup's requests (popup.ts), from the popup page only and never the host's methods: it can read the state
+ * and take a tab back, nothing that touches a page. */
+const popup: Record<string, (m: Params) => Promise<unknown>> = {
+  state: async () => {
+    await tabs.load();
+    const acting = new Set(debug.attachedTabs());
+    const sessions = await Promise.all(Object.entries(tabs.allHolds()).map(async ([name, held]) => ({
+      name,
+      tabs: await Promise.all(held.map(async ({ tab, how }) => {
+        const t = await chrome.tabs.get(tab).catch(() => null);
+        return { tab, how, title: t?.title ?? "", url: t?.url || t?.pendingUrl || "", acting: acting.has(tab) };
+      })),
+    })));
+    return {
+      build: build(), conn, error, about, policy: getPolicy(), sessions,
+      file_access: await chrome.extension.isAllowedFileSchemeAccess(),
+    };
+  },
+  takeBack: async (m) => ({ taken: await tabs.takeBack(Number(m.tab), debug.detach) }),
+  retry: async () => {
+    backoff = 1000;
+    connect();
+    return {};
+  },
+};
+
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  const own = sender.id === chrome.runtime.id && sender.url?.startsWith(chrome.runtime.getURL("popup.html"));
+  const f = own && typeof m?.popup === "string" && Object.hasOwn(popup, m.popup) ? popup[m.popup] : undefined;
+  if (!f) return false;
+  f(m).then((result) => reply({ result }), (e) => reply({ error: String(e?.message ?? e) }));
+  return true;
+});
 
 tabs.watch();
 debug.watch();

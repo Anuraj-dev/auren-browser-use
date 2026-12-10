@@ -306,6 +306,7 @@ warning or a save dialog waiting for the user); `input.click`'s `download` gets 
 | `page.loaded` | `{tab, url, title}`: the top frame finished loading |
 | `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `opened` |
 | `tab.closed` | `{tab}` |
+| `tab.released` | `{tab, by: "user"}`: the user took the tab back from the extension's popup; the session no longer holds it |
 | `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
 | `filechooser.opened` | `{tab, chooser, multiple}`: answer with `files.set {chooser}` (only while attached) |
 | `debugger.detached` | `{tab, reason: "canceled_by_user"}`: the user cancelled debugging (other detaches are re-made, or come with `tab.closed`) |
@@ -324,7 +325,9 @@ if it is a `download.*` event, and dropped otherwise. Methods only on this hop (
 `unknown_method`):
 
 - `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local`.
-- `policy.set {allow, block, upload_dirs, idle_detach, cursor}` → `{}`: sent after identity, before any client
-  request is forwarded.
+- `policy.set {allow, block, upload_dirs, idle_detach, cursor, about}` → `{}`: sent after identity, before any client
+  request is forwarded. `about` is `{abu, build, browser, profile}`: the abu version, the extension build it
+  ships (the popup asks for a reload when the running build differs), and the browser and profile names. Only
+  the popup reads it.
 - `ping` → `{}`: the host's 20 s heartbeat, which keeps the service worker from going idle. Doesn't count as
   page work.

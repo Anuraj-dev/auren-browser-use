@@ -57,7 +57,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
 | `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
 | `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document |
-| `not_hit` | a click's point lands on something else (covered) |
+| `not_hit` | a click's point lands on something else (covered; `error.data.covered_by` says what, when abu can name it) |
 | `not_focused` | `input.press` with a `ref`: focus isn't in that field |
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
 | `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer` |
@@ -186,15 +186,23 @@ against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
 couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
 
-**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], expect?, expect_download?: false}`
-→ `{delivered, download?, observation}`. `delivered`: the press and release reached the element.
+**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], force?: false, expect?, expect_download?: false}`
+or `{tab, x, y, …}` → `{delivered, hit?, forced?, covered_by?, download?, observation}`. `delivered`: the press
+and release reached the element. `button` `"right"` or `"middle"`; `count: 2` is a double-click.
 `expect_download: true` waits up to 60 s for a download that starts during the click and returns
 `{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
 `attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
 page, else `"unknown"` (with every candidate in `candidates`). `download` is `null` if none started within
 60 s, so such a click can take ~75 s: clients' timeouts must allow for it.
-Trusted callers may also pass `{tab, x, y}` (viewport CSS px; offered over MCP only with config.toml
-`mcp_coordinates = true`) or `strategy: "script"` (not over MCP).
+`{tab, x, y}` (viewport CSS px, instead of `ref`) clicks a point: the frame there must be one the site lists allow
+(`blocked_site`, `unsupported_page` otherwise, nothing sent), and `hit` reports what the point landed on,
+`{role, name, ref?}` (the nearest element a snapshot would name; `ref` when the last snapshot gave it one) so a
+caller can see a miss. Offered over MCP unless config.toml says `mcp_coordinates = false`.
+`force: true` clicks the ref'd element by script (`element.click()`, no pointer) even when something covers it
+or it isn't visible: the site lists, the ref's stale check and the guards still hold. The result has
+`forced: true` and `covered_by` when abu could name what a real click would have hit. It needs a ref and a
+plain left click (`bad_request` with `x`, `y`, another button, `count` or modifiers). `strategy: "script"` does
+the same click without the report (trusted callers; not over MCP).
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
 `{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
@@ -212,16 +220,18 @@ these fields' values too.
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
 `"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
 
-**`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved, observation}`. Mouse-wheel
-events over the page (or over `ref`'s scrollable box), `amount` viewports.
+**`input.scroll`** `{tab, ref?, x?, y?, direction: "down" | "up", amount?: 0.9}` → `{moved, hit?, observation}`.
+Mouse-wheel events over the page's centre (or over `ref`'s scrollable box, or at the point `x`, `y`, which
+reports `hit` as for clicks), `amount` viewports.
 
 **`input.select`** `{tab, ref, values: [..], expect?}` → `{selected: [..], observation}`. Values match an
 option's value or its label; `selected` lists labels; no match is `bad_request` (`applied: "no"`).
 
-**`input.hover`** `{tab, ref}` → `{observation}`.
+**`input.hover`** `{tab, ref}` or `{tab, x, y}` → `{hit?, observation}`. A point is checked and reported as for
+clicks.
 
 **`input.drag`** `{tab, ref, to, expect?}` or `{tab, ref, to_x, to_y, expect?}` → `{delivered, html_drag,
-observation}`. Presses on `ref`, moves to the drop target in steps and lets go there. An HTML drag the page
+dropped_on?, observation}` (`dropped_on`: what is at `to_x`, `to_y` after the drop, as `hit` for clicks). Presses on `ref`, moves to the drop target in steps and lets go there. An HTML drag the page
 starts is caught (`Input.setInterceptDrags`) and dropped with its data (`html_drag: true`); a drag run on
 pointer events gets the moves. Both must be on screen together (`not_hit`). `to_x`, `to_y` as for clicks.
 Every point the pointer passes must be in a frame the site lists allow. Right before the drop, the guards,

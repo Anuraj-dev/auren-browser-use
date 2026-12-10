@@ -267,6 +267,33 @@ tested, and each test run against the code before the fix.
   event, not only before it.
 Tests: 81 Rust (55 unit, 12 cli, 14 host; the host test now relays `turn.end {keep_cancel}` and one MCP assertion covers `expect.title`), 1 new Node test (`npm test`), 54 e2e (6 new: same_form shapes, Enter after a rewrite, a user's page-opened tab, `expect.title`, `keep_cancel` on the wire, the client's `closed`): 52 headless pass, the 2 headed ones pass with a display (throwaway profiles). Each new test fails on the old code or with its fix reverted.
 
+### Review of the hardening branch (2026-12-10)
+Seven problems found in review, all real, each with a test that failed before its fix:
+- `same_form` passed when the one field showing wasn't the guarded one (drafts swapped, or the guarded one
+  disabled by its fieldset). The guarded field must now be that field, early and in the page.
+- Fields under `[inert]` no longer count (an emoji picker's search box made a composer look ambiguous).
+- A stopped key-down's key-up still reached the page, so a send-on-release composer would send. Key arms now stop
+  it; a key-up is never judged or counted.
+- `arm()` left its listeners in the page when something threw after installing them; the title re-read had no
+  `actual`; `off` didn't clear its timer.
+- `turn.end {keep_cancel}` forgot the tabs of the turn, so a kept Cancel on a released tab was never cleared.
+- `input.type` with `submit` now says `error.data.enter: "not_pressed"` when the Enter never reached the page.
+- Python `Connection.close()` didn't hang up. It does now: `closed` is true and calls raise `NotConnected`.
+  The host releases tabs on a disconnect only for `release_on_close` sessions, which the client doesn't ask for.
+- Also corrected in architecture.md: what an older `window` listener changes at once is seen on that event.
+Tests: 81 Rust, 4 Node, 56 e2e (54 headless pass, the 2 headed ones pass with a display).
+
+Known limits (recorded, not fixed):
+- An older extension still loaded in a browser silently ignores new `expect` keys (`title`); `abu doctor` flags
+  the build mismatch, a request doesn't.
+- The focus or an iframe can move between the check and the press.
+- `url` and `title` aren't held in the page for modifier presses without a `ref`, or inside child frames.
+- `same_form` doesn't see controls tied by `form="..."` that sit outside the form, or editors in shadow DOM.
+- An accessible name that comes from a child image's `alt` can change without the fingerprint changing.
+- `input.type` doesn't hold `expect.value` on the field it is typing into.
+- Another session's `turn.end` can clear a Cancel on a tab it had in its turn.
+- When the host drops mid-request, the Python client raises `NotConnected`, with no `applied` to go by.
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

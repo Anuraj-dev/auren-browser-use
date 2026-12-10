@@ -20,7 +20,12 @@ const epochs = new Map<number, number>();
 const epoch = (tab: number) => epochs.get(tab) ?? 0;
 const turns = new Map<string, Set<number>>();
 const idle = new Map<number, ReturnType<typeof setTimeout>>();
-const dialogs = new Map<number, { id: string; type: string }>();
+/** A JavaScript dialog open in a tab, as results and errors show it. */
+export interface Dialog { id: string; type: string; message: string; default: string }
+// The dialog open in each tab. Only the attachment that saw a dialog open can answer it: Chrome tells a new one
+// "No dialog is showing", and its Page.enable waits for the dialog to close. So abu keeps the attachment while
+// a dialog is open, and a record outlives a lost attachment (`lost`) until the dialog is known to be gone.
+const dialogs = new Map<number, Dialog & { lost: boolean }>();
 const choosers = new Map<string, { tab: number; backendNodeId: number; frameId: string; multiple: boolean }>();
 const generations = new Map<number, number>();
 // Ids stay unique across worker restarts: a late answer to an old worker's dialog can't hit a new one.
@@ -76,6 +81,7 @@ export async function cdp<T = any>(tab: number, method: string, params: object =
     const msg = String(e instanceof Error ? e.message : e);
     if (GONE.test(msg)) {
       if (attached.delete(tab)) {
+        console.info("abu: the debugger went away", { tab, method, detail: msg.slice(0, 300), dialog: dialogs.has(tab) });
         lost.add(tab);
         forget(tab);
         void journal();
@@ -169,7 +175,11 @@ async function connectOnce(tab: number, again = false): Promise<void> {
   try {
     await journal();
     for (const [method, params] of SETUP) {
-      await cdp(tab, method, params, 30_000, 0);
+      // A dialog seen open before the attachment was lost: a page that answers at once has no dialog any more,
+      // one that doesn't is still blocked by it (not 30 s of waiting, then the same).
+      const seen = method === "Page.enable" ? dialogs.get(tab) : undefined;
+      await cdp(tab, method, params, seen ? 2_000 : 30_000, 0).catch((e) => (seen && e?.code === "timeout" ? blocked(tab) : Promise.reject(e)));
+      if (seen && dialogs.get(tab) === seen) dialogs.delete(tab);
       refuseIfCancelled(tab);
       if (!attached.has(tab)) fail("cdp_error", "the debugger went away while attaching", undefined, { method, detail: "detached" });
     }
@@ -192,14 +202,16 @@ export async function attach(tab: number, session: string): Promise<void> {
 function touch(tab: number) {
   clearTimeout(idle.get(tab));
   const seconds = getPolicy()?.idle_detach ?? 30;
-  idle.set(tab, setTimeout(() => inTab(tab, () => detach(tab)), seconds * 1000));
+  // Not while a dialog is open: a new attachment couldn't answer it.
+  idle.set(tab, setTimeout(() => inTab(tab, async () => (dialogs.has(tab) ? touch(tab) : void (await detach(tab)))), seconds * 1000));
 }
 
-/** Everything that only means something while attached. */
+/** Everything that only means something while attached. An open dialog stays known, as one abu can't answer. */
 function forget(tab: number) {
   clearTimeout(idle.get(tab));
   idle.delete(tab);
-  dialogs.delete(tab);
+  const d = dialogs.get(tab);
+  if (d) d.lost = true;
   for (const [k, c] of choosers) if (c.tab === tab) choosers.delete(k);
 }
 
@@ -229,6 +241,12 @@ export async function turnEnd(session: string) {
     inTab(tab, async () => {
       const holder = sessionOf(tab);
       if (holder && holder !== session) return false; // handed to another session: its attachment now
+      if (dialogs.has(tab) && attached.has(tab)) {
+        // Detaching would leave the dialog unanswerable (the next turn's attachment can't): the idle detach
+        // lets go once it's closed.
+        touch(tab);
+        return false;
+      }
       return detach(tab);
     }).catch(() => false)));
   let changed = false;
@@ -238,15 +256,43 @@ export async function turnEnd(session: string) {
 }
 
 export const attachedTabs = () => [...attached];
-export const openDialog = (tab: number) => dialogs.get(tab);
+export function openDialog(tab: number): Dialog | undefined {
+  const d = dialogs.get(tab);
+  return d && { id: d.id, type: d.type, message: d.message, default: d.default };
+}
+
+/** Fails with dialog_open, naming the open dialog and whether abu can answer it. */
+export function blocked(tab: number): never {
+  const d = dialogs.get(tab);
+  if (!d?.lost) {
+    return fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer", undefined, d && { dialog: openDialog(tab), answerable: true, untrusted: true });
+  }
+  return fail(
+    "dialog_open",
+    "a JavaScript dialog blocks the page, and abu can't answer it: the debugger attachment that saw it open is gone, and Chrome lets no other answer it. The user has to answer it in the browser (or close the tab)",
+    undefined,
+    { dialog: openDialog(tab), answerable: false, untrusted: true },
+  );
+}
 
 export async function answerDialog(tab: number, dialog: string, accept: boolean, text?: string) {
   const d = dialogs.get(tab);
   if (!d || d.id !== dialog) fail("stale_ref", "that dialog isn't open any more");
+  if (d!.lost) blocked(tab);
   const params: Record<string, unknown> = { accept: Boolean(accept) };
   if (typeof text === "string") params.promptText = text;
-  await cdp(tab, "Page.handleJavaScriptDialog", params);
-  dialogs.delete(tab);
+  // Only this record: the page may open its next dialog before the answer's reply arrives.
+  const done = () => dialogs.get(tab) === d && dialogs.delete(tab);
+  try {
+    await cdp(tab, "Page.handleJavaScriptDialog", params);
+  } catch (e) {
+    if (e instanceof AbuError && /no dialog is showing/i.test(String((e.data as any)?.detail))) {
+      done();
+      fail("stale_ref", "that dialog isn't open any more");
+    }
+    throw e;
+  }
+  done();
 }
 
 export function chooser(id: string, tab: number) {
@@ -261,6 +307,7 @@ export function watch() {
     const tab = source.tabId;
     if (tab === undefined) return;
     const was = attached.delete(tab);
+    if (was) console.info("abu: Chrome detached the debugger", { tab, reason, dialog: dialogs.has(tab) });
     forget(tab);
     // Only the user's Cancel is news: a closed tab says tab.closed, and a dropped attachment is re-made.
     if (reason !== "canceled_by_user") {
@@ -275,6 +322,7 @@ export function watch() {
   });
   chrome.tabs.onRemoved.addListener((tab) => {
     forget(tab);
+    dialogs.delete(tab);
     lost.delete(tab);
     if (attached.delete(tab) || cancelled.delete(tab)) void journal();
   });
@@ -284,7 +332,7 @@ export function watch() {
     const holder = sessionOf(tab);
     if (method === "Page.javascriptDialogOpening") {
       const id = nextId("d");
-      dialogs.set(tab, { id, type: params.type });
+      dialogs.set(tab, { id, type: params.type, message: params.message ?? "", default: params.defaultPrompt ?? "", lost: false });
       if (holder) emit("dialog.opened", { tab, dialog: id, type: params.type, message: params.message, default: params.defaultPrompt ?? "", untrusted: true }, holder);
     } else if (method === "Page.javascriptDialogClosed") {
       dialogs.delete(tab);

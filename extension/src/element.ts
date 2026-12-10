@@ -3,7 +3,7 @@
  * world (page code can't see or touch it), aiming a click, and the `expect` guards.
  */
 import { fail } from "./errors";
-import { cdp, generation, openDialog } from "./debugger";
+import { blocked, cdp, generation, openDialog } from "./debugger";
 import { allows } from "./policy";
 import * as refs from "./refs";
 import { sessionOf } from "./tabs";
@@ -20,10 +20,14 @@ export function orDialog<T>(tab: number, p: Promise<T>): Promise<T | typeof DIAL
   });
 }
 
-/** A CDP command that gives up with dialog_open when a dialog blocks the page (the renderer would hang). */
+/**
+ * A CDP command that gives up with dialog_open when a dialog blocks the page (the renderer would hang): not
+ * sent at all while one is open, and given up on as soon as one opens.
+ */
 export async function send<T = any>(tab: number, method: string, params: object = {}, ms?: number): Promise<T> {
+  if (openDialog(tab)) blocked(tab);
   const r = await orDialog(tab, cdp<T>(tab, method, params, ms));
-  if (r === DIALOG) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
+  if (r === DIALOG) blocked(tab);
   return r as T;
 }
 
@@ -105,6 +109,7 @@ async function world(tab: number, frameId: string, loaderId: string, fresh = fal
 
 /** Frees what page work left in the page (object handles); also forgets a closed tab's worlds. */
 export function release(tab: number) {
+  if (openDialog(tab)) return; // the renderer is blocked: the next page work frees them
   void cdp(tab, "Runtime.releaseObjectGroup", { objectGroup: "abu" }, 5_000).catch(() => {});
 }
 chrome.tabs.onRemoved.addListener((tab) => {
@@ -238,7 +243,7 @@ export async function shownName(tab: number, r: { backendNodeId: number; shown: 
  */
 export async function gate(tab: number, session: string, t?: Target | null): Promise<Map<string, Frame>> {
   if (sessionOf(tab) !== session) fail("not_held", "this session doesn't hold that tab any more");
-  if (openDialog(tab)) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
+  if (openDialog(tab)) blocked(tab);
   checkPage(await chrome.tabs.get(tab).then((x) => x.url ?? "", () => fail("no_tab", "there is no tab with that id (it was closed)")));
   const fs = await frames(tab);
   if (!frameAllowed(mainFrame(fs), fs)) fail("blocked_site", "this site is blocked by the site lists");

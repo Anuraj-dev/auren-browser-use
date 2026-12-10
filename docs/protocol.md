@@ -60,7 +60,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `not_hit` | a click's point lands on something else (covered) |
 | `not_focused` | `input.press` with a `ref`: focus isn't in that field |
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
-| `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer` |
+| `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer`. `error.data` is `{dialog: {id, type, message, default}, answerable, untrusted: true}`; `answerable: false` when abu lost the debugger attachment that saw the dialog open (Chrome lets no other answer it): the user has to answer it in the browser |
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
 | `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
@@ -89,7 +89,9 @@ tabs to finish, then detaches the debugger from every tab the session attached i
 included, unless another session holds the tab now: its attachment is that session's), resets focus
 emulation and interception, and clears `user_cancelled`. Detaching goes through each tab's queue, so it never
 cuts into another session's action. Requests sent after it start
-the next turn. Also happens by itself after `idle_detach` seconds without page work (default 30).
+the next turn. Also happens by itself after `idle_detach` seconds without page work (default 30). A tab with
+an open JavaScript dialog stays attached through both (it's not in `detached`): only the attachment that saw a
+dialog open can answer it. It's detached `idle_detach` seconds after the dialog closes.
 
 ### Tabs
 
@@ -180,7 +182,8 @@ Every input method takes an optional `expect` (all parts optional, checked right
 {"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
 ```
 
-and returns `{…, observation, untrusted: true}`. An observation is
+and returns `{…, dialog?, observation, untrusted: true}`. `dialog` is `{id, type, message, default}` when the
+action left a JavaScript dialog open (it opened one): answer it with `dialog.answer`. An observation is
 `{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
 against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
@@ -235,8 +238,10 @@ start).
 must resolve inside `upload_dirs`. `chooser` is the id from a `filechooser.opened` event; a chooser that was
 already answered or whose document is gone is `stale_ref`.
 
-**`dialog.answer`** `{tab, dialog, accept, text?}` → `{observation}`. `dialog` is the id from
-`dialog.opened`; a late answer to a dialog that's gone is `stale_ref`.
+**`dialog.answer`** `{tab, dialog, accept, text?}` → `{dialog?, observation}`. `dialog` is the id from the
+action's result, a `dialog_open` error or `dialog.opened`; `text` is a prompt's answer. A late answer to a
+dialog that's gone is `stale_ref`; one abu can no longer answer is `dialog_open` with `answerable: false`.
+`dialog` in the result is the page's next dialog, if it opened one right away.
 
 **`downloads.list`** `{since?: unix seconds}` → `{downloads: [{id, url, path, state, bytes, mime, ended, danger?,
 paused?, note?}], untrusted: true}`: the newest 20 downloads that started while some session held a tab. The

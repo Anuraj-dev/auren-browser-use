@@ -23,15 +23,21 @@ export function withPage<T>(tab: number, session: string, work: () => Promise<T>
     const t = await tabs.held(tab, session);
     el.checkPage(t.url || t.pendingUrl || "");
     await debug.attach(tab, session);
-    if (debug.openDialog(tab)) fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer");
+    if (debug.openDialog(tab)) debug.blocked(tab);
     const stop = acts ? await el.live(tab) : null;
     try {
-      return await work();
+      return withDialog(tab, await work());
     } finally {
       await stop?.();
       el.release(tab);
     }
   });
+}
+
+/** An action's result, with the dialog it opened (if one is open now): answer it with dialog.answer. */
+function withDialog<T>(tab: number, r: T): T {
+  const dialog = debug.openDialog(tab);
+  return dialog && r && typeof r === "object" && "observation" in r ? { ...r, dialog } : r;
 }
 
 const page = async (tab: number) => {
@@ -299,7 +305,7 @@ export async function answer(tab: number, session: string, p: P) {
       const stop = await el.live(tab);
       try {
         const settled = await settle(tab, w);
-        return { observation: await observe(session, tab, settled), untrusted: true };
+        return withDialog(tab, { observation: await observe(session, tab, settled), untrusted: true });
       } finally {
         await stop();
       }

@@ -16,10 +16,15 @@ export interface Options {
   /** Only lines holding this text (any case), with the row or list item around each, and the lines above them. */
   find?: string;
 }
-export interface Snapshot { text: string; refs: Record<string, { role: string; name: string }>; truncated: boolean; doc: string; found?: number }
+export interface Snapshot {
+  text: string; refs: Record<string, { role: string; name: string }>; truncated: boolean; doc: string;
+  /** `find`: how many lines hold the text; `more` when only the first FIND_SHOWN of them are shown. */
+  found?: number; more?: boolean;
+}
 
 const MAX_NODES = 100_000;
 const FIND_CHARS = 5_000_000; // how much of the page `find` looks through
+const FIND_SHOWN = 200; // matches `find` shows (all are counted)
 // Date, time and colour inputs are one field each (their parts inside are Chrome's own).
 const INTERACTIVE = new Set(["button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox", "option",
   "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "slider", "spinbutton", "treeitem", "DisclosureTriangle",
@@ -197,6 +202,7 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
           if (v) s += ": [password]";
         } else if (v !== undefined && v !== "") s += ": " + q(cut(String(v), 300));
       }
+      if (role === "combobox") s += optionsHint(n, byId);
       const named = CONTAINER.has(role) && name !== "";
       push({ depth, s, shown, label, mint: (interactive || named) && back ? { frame: f, back, role } : undefined });
       if (!leaf) kids(depth + 1, label, inside || interactive);
@@ -267,18 +273,39 @@ async function extract(tab: number, opts: Options): Promise<Snapshot | null> {
   await m.save();
   const out: Snapshot = { text, refs: shownRefs, truncated, doc: main.loaderId };
   if (keep) out.found = keep.count;
+  if (keep && keep.count > FIND_SHOWN) out.more = true;
   return out;
 }
 
-/** Which lines `find` shows: each match (at most 200), the row or list item around it, and the lines above. */
+const OPTIONS_SHOWN = 5;
+
+/** A select's first few options (a combobox doesn't show its insides), e.g. ` [options: "S", "M", … 9 in all]`; "" when none are in the tree. */
+function optionsHint(n: any, byId: Map<string, any>): string {
+  const names: string[] = [];
+  let count = 0;
+  const go = (x: any, depth: number) => {
+    if (!x || depth > 3 || count > 1000) return;
+    const r = x.role?.value;
+    if (r === "option" || r === "MenuListOption") {
+      if (count++ < OPTIONS_SHOWN) names.push(q(cut(flat(String(x.name?.value ?? "")), 40)));
+      return;
+    }
+    for (const id of x.childIds ?? []) go(byId.get(id), depth + 1);
+  };
+  for (const id of n.childIds ?? []) go(byId.get(id), 1);
+  if (!count) return "";
+  return ` [options: ${names.join(", ")}${count > OPTIONS_SHOWN ? `, … ${count} in all` : ""}]`;
+}
+
+/** Which lines `find` shows: each match (the first FIND_SHOWN), the row or list item around it, and the lines above; and how many match. */
 function found(lines: Line[], find: string) {
   const f = find.toLowerCase();
   const keep = new Array<boolean>(lines.length).fill(false);
   let count = 0;
-  for (let i = 0; i < lines.length && count < 200; i++) {
+  for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     if (!(l.textKey !== undefined ? flat(l.raw!) : `${l.label ?? ""} ${l.s}`).toLowerCase().includes(f)) continue;
-    count++;
+    if (++count > FIND_SHOWN) continue;
     let record = i;
     for (let j = i - 1, d = l.depth; j >= 0 && d > 0; j--) {
       if (lines[j].depth >= d) continue;

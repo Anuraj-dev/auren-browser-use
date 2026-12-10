@@ -320,6 +320,24 @@ class Page(unittest.TestCase):
         self.c.call("input.click", tab=tab, ref=send, expect=ok)      # (same_form isn't in it: Send's form has two text fields)
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: see you at 6")
 
+    def test_expect_title(self):
+        tab, s = self.open("titles.html")
+        send = ref(s["snapshot"], "button", "Send")
+        for title in ("Chat with Bob", "chat with ann", ""):                      # exact: other chat, other case
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=send, expect={"title": title})
+            self.assertEqual((e.applied, e.data["guard"], e.data["actual"]), ("no", "title", "Chat with Ann"))
+            self.assertEqual(e.message, "the tab's title isn't the expected one")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        self.assertTrue(self.c.call("input.click", tab=tab, ref=send, expect={"title": "Chat with Ann", "name": "Send"})["delivered"])
+        self.assertEqual(self.eval(tab, "sent.textContent"), "sent to Chat with Ann")
+        self.fails("expect_failed", "input.press", tab=tab, keys="Escape", expect={"title": "Chat with Bob"})
+
+        # The title changes as the pointer arrives, after every check and right before the press: it is stopped.
+        tab, s = self.open("titles.html")
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(s["snapshot"], "button", "Switch"), expect={"title": "Chat with Ann"})
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
     def test_same_form_composers(self):
         # same_form ties a button to the one message box it sends: they share a form or composer box that holds
         # exactly one text field. Hidden, disabled and non-text inputs don't count, nor does a search box elsewhere.

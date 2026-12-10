@@ -314,11 +314,15 @@ const ARM = String.raw`function(field, g) {
   };
   const formOk = () => !g.sameForm || (!!formOf(el) && formOf(el) === formOf(field));
   const urlOk = () => g.url == null || location.href === g.url; // (CDP drops null keys: == null)
+  // The tab's title is the page's own (or its address, when it has none): the extension checks it against the
+  // expected one, and from here on the page's title must stay what it is now.
+  const title0 = g.title ? document.title : null;
+  const titleOk = () => title0 === null || document.title === title0;
   if (!urlOk()) return {guard: 'url'};
   if (!valueOk()) return {guard: 'value'};
   if (!formOk()) return {guard: 'same_form'};
   const f0 = print();
-  const holds = () => print() === f0 && urlOk() && valueOk() && formOk();
+  const holds = () => print() === f0 && urlOk() && titleOk() && valueOk() && formOk();
   const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, holds};
   const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
   // A listener on window doesn't see into closed shadow roots, so the window one asks the innermost closed
@@ -395,6 +399,7 @@ export async function arm(tab: number, session: string, t: Target, expect: Expec
   }
   const g = {
     url: expect?.url !== undefined && !t.frame.parentId ? expect.url : null,
+    title: expect?.title !== undefined && !t.frame.parentId, // (a frame's document.title isn't the tab's)
     value: expect?.value ?? null, sameForm: Boolean(expect?.same_form), types: o.types, focus: Boolean(o.focus), typing: Boolean(o.typing),
   };
   const r = await callOn<{ guard?: string; token?: string }>(tab, t, ARM, [field, g]);
@@ -409,6 +414,10 @@ export async function arm(tab: number, session: string, t: Target, expect: Expec
     off: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}']; if (s) s.off(); }`).then(() => {}, () => {}),
     holds: `(() => { const s = (globalThis.__abuArms || {})['${token}']; return !!s && s.holds(); })()`,
   };
+  if (expect?.title !== undefined && (await tabTitle(tab)) !== expect.title) {
+    await armed.off(); // re-read after arming, like the name below: the page holds to what it shows now
+    guard("title", "the tab's title isn't the expected one");
+  }
   if (t.ref) {
     // re-read after arming: what the page shows from here on is held to this by the fingerprint
     const ax = await send(tab, "Accessibility.getPartialAXTree", { backendNodeId: t.backendNodeId, fetchRelatives: false }).catch(() => null);
@@ -504,10 +513,12 @@ export async function formId(tab: number, t: Target): Promise<string | null> {
   return `f${d.node.backendNodeId}`;
 }
 
-export interface Expect { url?: string; name?: string; field?: string; value?: string; same_form?: boolean }
+export interface Expect { url?: string; title?: string; name?: string; field?: string; value?: string; same_form?: boolean }
 
 const guard = (which: string, message: string, actual?: unknown, applied: "no" | "unknown" = "no"): never =>
   fail("expect_failed", message, applied, actual === undefined ? { guard: which } : { guard: which, actual, untrusted: true });
+
+const tabTitle = async (tab: number) => (await chrome.tabs.get(tab)).title ?? "";
 
 /** Checks `expect` right before input is sent (inside the tab's queue). */
 export async function checkExpect(tab: number, expect: Expect | undefined, target: Target | null, fs: Map<string, Frame>) {
@@ -516,6 +527,10 @@ export async function checkExpect(tab: number, expect: Expect | undefined, targe
   if (expect.url !== undefined) {
     const url = (await chrome.tabs.get(tab)).url ?? "";
     if (url !== expect.url) guard("url", "the tab's URL isn't the expected one", url);
+  }
+  if (expect.title !== undefined) {
+    const title = await tabTitle(tab);
+    if (title !== expect.title) guard("title", "the tab's title isn't the expected one", title);
   }
   if (expect.name !== undefined) {
     if (!target) fail("bad_request", "expect.name needs a ref");

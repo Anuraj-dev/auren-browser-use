@@ -10,6 +10,10 @@
 Protocol: docs/protocol.md. Results that carry page text say `untrusted: True`: wrap that text before a
 model sees it. A request that may have acted is never retried here (see AbuError.applied).
 
+Input methods take `expect={...}`, checked right before the input goes out (else AbuError expect_failed,
+nothing sent): `url` and `title` (both exact), `name`, `field` + `value`, `same_form`. For example
+`b.call("input.click", tab=tab, ref=send, expect={"url": here, "title": chat, "field": box, "value": text, "same_form": True})`.
+
 `b.call("turn.end", keep_cancel=True)` ends the turn but leaves a Cancel the user just pressed on the
 "started debugging" bar in place (the tab keeps refusing with user_cancelled until a turn.end without it).
 """

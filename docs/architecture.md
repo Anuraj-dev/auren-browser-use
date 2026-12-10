@@ -158,6 +158,7 @@ Auren confirms risky actions with the user and must act on exactly what was conf
 takes an optional `expect`, checked inside the tab's queue right before the input is sent:
 
 - `url`: the tab's URL is still this;
+- `title`: the tab's title is still this (compared exactly like the URL; the page's own title is watched too);
 - `name`: the target's accessible name is still this;
 - `field` + `value`: that field still holds exactly this text;
 - `same_form`: the target and `field` belong together (Auren's `same_box`): the same form, or with no form the

@@ -184,10 +184,15 @@ over MCP.
 Every input method takes an optional `expect` (all parts optional, checked right before the input is sent):
 
 ```json
-{"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
+{"url": "https://…", "title": "Ann", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
 ```
 
 - `url`: the tab's URL is exactly this.
+- `title`: the tab's title is exactly this, compared the way `url` is (case and spaces count): the string
+  `tabs.list` and the results' `title` show. A mismatch is `expect_failed` with `error.data` `{guard: "title",
+  actual}` (`actual` is the page's title, untrusted). A page without a `<title>` shows its address as the title.
+  The page's own title is watched as well: if it changes after the check and before the input (a chat app
+  switching to another conversation), the input is stopped (`guard: "changed"`).
 - `name`: the target's accessible name is exactly this (needs a `ref`).
 - `field` + `value`: the field `field` (a ref in the target's frame) holds exactly this text (a rich textbox is
   compared with whitespace and quotes folded). `value` needs `field`.

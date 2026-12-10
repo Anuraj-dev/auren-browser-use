@@ -217,7 +217,11 @@ selects what it holds when `replace`, types with `Input.insertText`, then reads 
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it
 holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
-presses Enter once in that field, only if `check` is `ok`. Date, time, month, week, colour and range inputs
+presses Enter once in that field, only if `check` is `ok` and the field still holds what was read back: the
+read-back fires a `change` event, and the page's handlers (or a debounced one) may rewrite the text, say
+`:smile:` into an emoji. The field is read again right before the Enter and in the page at the key itself;
+if it holds something else, no Enter is sent and the request fails with `expect_failed` (`applied: "unknown"`:
+the text went in). Date, time, month, week, colour and range inputs
 take their value instead, in the field's own format (`2024-12-31`, `13:45`, `2024-12-31T13:45`, `2024-12`,
 `2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`,
 then read back (`differs` with `value` if the page's handlers changed it); a value the field doesn't take is
@@ -225,7 +229,9 @@ then read back (`differs` with `value` if the page's handlers changed it); a val
 these fields' values too.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
-`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
+`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`). An
+`expect.field` and `expect.value` are checked right before the keys and again in the page at the key event
+itself, with or without `ref`: a field that no longer holds the text stops the key (`expect_failed`).
 
 **`input.scroll`** `{tab, ref?, direction: "down" | "up", amount?: 0.9}` → `{moved, observation}`. Mouse-wheel
 events over the page (or over `ref`'s scrollable box), `amount` viewports.

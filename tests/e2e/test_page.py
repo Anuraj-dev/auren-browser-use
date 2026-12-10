@@ -219,6 +219,38 @@ class Page(unittest.TestCase):
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
         self.assertIn('"Sent: ping"', r["observation"]["text"])
 
+    def test_enter_after_type_refuses_text_the_page_rewrote(self):
+        tab, s = self.open("rewrite.html")
+        text = s["snapshot"]
+        msg, draft = ref(text, "textbox", "Message"), ref(text, "textbox", "Draft")
+
+        # The page turns ":smile:" into an emoji on `change`, which abu fires after reading the text back and
+        # before the Enter: what the box holds then isn't what was read back, so no Enter.
+        e = self.fails("expect_failed", "input.type", tab=tab, ref=msg, text=":smile: hi", submit=True)
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "value"))        # the text went in, the Enter didn't
+        self.assertIn("rewrote", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent + '|' + msg.value"), "|😄 hi")
+        # Text the page leaves alone still goes: same page, same flow.
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=msg, text="all good", submit=True)["check"], "ok")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: all good")
+
+        # Enter as a separate press: the field is read again right before it, with or without the ref.
+        self.eval(tab, "sent.textContent = ''")
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=msg, text=":smile: bye")["check"], "ok")
+        for keys in ({"ref": msg}, {}):
+            e = self.fails("expect_failed", "input.press", tab=tab, keys="Enter", expect={"field": msg, "value": ":smile: bye"}, **keys)
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "value"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
+        # A handler that rewrites between the check and the key itself (here on the modifier's keydown, which
+        # comes first in Shift+Enter): the Enter is stopped in the page when its field no longer holds the text.
+        for keys in ({"ref": draft}, {}):
+            with self.subTest(keys=keys):
+                self.assertEqual(self.c.call("input.type", tab=tab, ref=draft, text="typed")["check"], "ok")
+                e = self.fails("expect_failed", "input.press", tab=tab, keys="Shift+Enter", expect={"field": draft, "value": "typed"}, **keys)
+                self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+                self.assertEqual(self.eval(tab, "sent2.textContent + '|' + draft.value"), "|rewritten")
+
     # --- keys, wheel, selects ---
 
     def test_press_scroll_select(self):

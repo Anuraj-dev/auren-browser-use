@@ -168,6 +168,21 @@ takes an optional `expect`, checked inside the tab's queue right before the inpu
 Any mismatch fails with `expect_failed` and nothing is sent. `page.inspect` reads the same facts without
 acting (Auren's `label_of`, `field_of`, `value_of`).
 
+The guards are read twice: in the extension when the request reaches the front of the tab's queue, then in the
+page, where a listener on `window` (capture phase) checks them again at every trusted mouse or key event of
+the input, before any later page handler sees it, and stops the event if one no longer holds. So no page code
+runs between the last check and the event it guards: a page that rewrites the text on a timer or in a
+`change` handler can't slip in between. `input.type` with `submit` arms the same listener for its Enter,
+holding the field to the text it read back. What remains:
+
+- A page listener on `window` in the capture phase, registered before abu's, runs first. Whatever it does is
+  seen at the next event, not the one it ran in.
+- A key combination is several events (modifiers first). Each is checked; a handler on one that changes the
+  field stops the keys after it, but the ones already sent are sent.
+- Key-up events aren't guarded, and neither is what the page does after a guarded key-down (a form's submit,
+  an async handler).
+- A navigation in the milliseconds between the last check and the first event: see HANDOFF.md, Known limits.
+
 ## Input
 
 Real input through `chrome.debugger`: `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`,

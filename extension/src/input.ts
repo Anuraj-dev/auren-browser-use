@@ -246,6 +246,8 @@ export function press(tab: number, session: string, p: P) {
         const now = await el.gate(tab, session);
         await el.checkFocusedFrame(tab, now);
         await el.checkExpect(tab, p.expect, null, now);
+        // The keys go to whatever has the focus, but a guarded field is held to its text up to the key, as with a ref.
+        if (p.expect?.field !== undefined) armed = await el.arm(tab, session, await el.resolve(tab, p.expect.field, now), p.expect, { types: KEY_EVENTS });
       }
       sent();
       if ((await pressKey(tab, k)) && armed) await keysLanded(armed, p.expect !== undefined);
@@ -335,12 +337,18 @@ const CHECK = `function(text, replace, before) {
   const want = replace ? text : before + text;
   if (got === want || canon(got) === canon(want)) {
     if (plain(b)) b.dispatchEvent(new Event('change', {bubbles: true}));     // as a person leaving the field would
-    return {r: 'ok', password};
+    return {r: 'ok', now: got, password};
   }
   const joined = s => canon(s).replace(/\\n/g, ' ');
   if (joined(got) === joined(want) || canon(got) === canon(want).replace(/\\n/g, '')) return {r: 'lines', password};
   return {r: 'differs', now: got, same: got === before, password};
 }`;
+
+/** The text was typed and read back, but the page changed it before Enter: the Enter is refused. */
+const rewritten = (e: unknown): never => {
+  if (e instanceof AbuError && e.code === "expect_failed") throw new AbuError(e.code, "the page rewrote the text after it was read back, so Enter wasn't pressed", "unknown", e.data);
+  throw e;
+};
 
 export function type(tab: number, session: string, p: P) {
   if (typeof p.text !== "string") fail("bad_request", "input.type needs text");
@@ -414,7 +422,18 @@ export function type(tab: number, session: string, p: P) {
       if (submit && got.r === "ok") {
         if ((await focusOf(true)) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
         await focusGate();
-        if (await pressKey(tab, parseKeys("Enter"))) await keysLanded(armed, hadExpect);
+        // The page's handlers may have changed the text since the read-back (the `change` the read-back fires,
+        // a debounced `input` handler): Enter goes out only while the field holds what was read. It is read again
+        // here, and in the page at the key itself (element.ts, ARM), so no handler runs in between.
+        const enter = await el.arm(tab, session, t, { field: p.ref, value: got.now }, { types: KEY_EVENTS, focus: true }).catch(rewritten);
+        try {
+          if (await pressKey(tab, parseKeys("Enter"))) {
+            await keysLanded(armed, hadExpect);
+            await keysLanded(enter, true);
+          }
+        } finally {
+          void enter.off();
+        }
       }
       return await finish(tab, session, w, result);
     } finally {

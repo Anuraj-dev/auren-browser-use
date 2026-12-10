@@ -141,18 +141,24 @@ const canon = s => String(s).replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace
 const TEXT_FIELDS = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox])'
   + ':not([type=radio]):not([type=file]):not([type=image]):not([type=range]):not([type=color]), textarea, '
   + '[contenteditable]:not([contenteditable=false]), [role=textbox]';
-const fields = n => { const all = [...n.querySelectorAll(TEXT_FIELDS)]; return all.filter(f => !all.some(g => g !== f && g.contains(f))); };
-// The form or composer box an element belongs to (Auren's same_box): its form; else for a text field the
-// largest box around it with no other text field, and for anything else that field's box when the nearest
-// box around it that holds a text field holds exactly one (and that one has no form).
+// A text field a person could type into: a disabled or hidden one is no candidate for the message.
+const typable = f => !f.matches(':disabled') && f.checkVisibility({visibilityProperty: true});
+const fields = n => { const all = [...n.querySelectorAll(TEXT_FIELDS)].filter(typable); return all.filter(f => !all.some(g => g !== f && g.contains(f))); };
+const formAround = el => el.form || el.closest('form');
+// The form or composer box an element belongs to (Auren's same_box), only when it holds exactly one text
+// field: a form with several can't say which one its button sends. Its form (a rich textbox or a div button
+// in a form too, not only form controls); else for a text field the largest box around it with no other text
+// field, and for anything else that field's box when the nearest box around it that holds a text field holds
+// exactly one (and that one has no form).
 const formOf = el => {
-  if (el.form) return el.form;
+  const form = formAround(el);
+  if (form) return fields(form).length === 1 ? form : null;
   let field = el.matches(TEXT_FIELDS) ? el : null;
   if (!field) {
     let p = el.parentElement;
     while (p && !fields(p).length) p = p.parentElement;
     const fs = p ? fields(p) : [];
-    if (fs.length !== 1 || fs[0].form) return null;
+    if (fs.length !== 1 || formAround(fs[0])) return null;
     field = fs[0];
   }
   let b = field;
@@ -529,7 +535,13 @@ export async function checkExpect(tab: number, expect: Expect | undefined, targe
   }
   if (expect.same_form) {
     const [a, b] = [await formId(tab, target!), await formId(tab, field)];
-    if (!a || a !== b) guard("same_form", "the element and the field don't belong to the same form");
+    if (!a || a !== b) {
+      // say why: a form with several text fields can't tie its button to one of them
+      const n = await callOn<number>(tab, target!, "function() { const f = formAround(this); return f ? fields(f).length : 0; }");
+      guard("same_form", n > 1
+        ? `the element's form holds ${n} text fields, so it can't be tied to the one field: refused`
+        : "the element and the field don't belong to the same form or message box");
+    }
   }
 }
 

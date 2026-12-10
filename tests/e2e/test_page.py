@@ -278,9 +278,51 @@ class Page(unittest.TestCase):
         self.assertEqual(e.data["guard"], "same_form")
 
         self.c.call("input.click", tab=tab, ref=post, expect={"field": chat, "same_form": True, "name": "Post"})
-        ok = {"url": self.b.url("form.html"), "name": "Send", "field": msg, "value": "see you at 6", "same_form": True}
-        self.c.call("input.click", tab=tab, ref=send, expect=ok)
+        ok = {"url": self.b.url("form.html"), "name": "Send", "field": msg, "value": "see you at 6"}
+        self.c.call("input.click", tab=tab, ref=send, expect=ok)      # (same_form isn't in it: Send's form has two text fields)
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: see you at 6")
+
+    def test_same_form_composers(self):
+        # same_form ties a button to the one message box it sends: they share a form or composer box that holds
+        # exactly one text field. Hidden, disabled and non-text inputs don't count, nor does a search box elsewhere.
+        sent = ("sent.textContent", "Sent: on my way")
+        shapes = [
+            # page, the message box, and the buttons that act on it with what each leaves on the page
+            ("composer-plain.html", "Message", {"Send": sent}),
+            ("composer-form.html", "Message", {"Send": sent, "Emoji": ("document.title", "emoji")}),  # inputs that don't count around it
+            ("composer-div.html", "Type a message", {"Send": sent, "Attach": ("document.title", "attach")}),  # no form at all
+        ]
+        for page, box, buttons in shapes:
+            for name, (probe, want) in buttons.items():
+                with self.subTest(page=page, button=name):
+                    tab, s = self.open(page)
+                    text = s["snapshot"]
+                    field = ref(text, "textbox", box)
+                    self.assertEqual(self.c.call("input.type", tab=tab, ref=field, text="on my way")["check"], "ok")
+                    r = self.c.call("input.click", tab=tab, ref=ref(text, "button", name),
+                                    expect={"field": field, "value": "on my way", "same_form": True})
+                    self.assertTrue(r["delivered"])
+                    self.assertEqual(self.eval(tab, probe), want)
+
+        # Two text fields in one form: which one does Send send? Refused, and the message says why.
+        tab, s = self.open("composer-two.html")
+        text = s["snapshot"]
+        for name in ("Message", "To"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                           expect={"field": ref(text, "textbox", name), "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "same_form"))
+            self.assertIn("2 text fields", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        self.assertNotIn("form", self.c.call("page.inspect", tab=tab, ref=ref(text, "button", "Send")))
+
+        # A box of another composer is another box (the search box on this page is not Send's).
+        tab, s = self.open("composer-div.html")
+        text = s["snapshot"]
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                       expect={"field": ref(text, "textbox", "Search or start a new chat"), "same_form": True})
+        self.assertEqual(e.data["guard"], "same_form")
+        self.assertNotIn("text fields", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
 
     def test_inspect(self):
         tab, s = self.open("form.html")
@@ -291,11 +333,10 @@ class Page(unittest.TestCase):
         msg, to, send = ins("textbox", "Message"), ins("textbox", "To"), ins("button", "Send")
         self.assertFalse(msg["search"])
         self.assertEqual(msg["value"], "")
-        self.assertEqual(msg["form"], send["form"])
-        self.assertEqual(to["form"], send["form"])
-        self.assertNotEqual(search["form"], send["form"])
+        for who in (msg, to, send):
+            self.assertNotIn("form", who)                              # a form with two text fields isn't one message box
         self.assertEqual(ins("textbox", "Chat message")["form"], ins("button", "Post")["form"])
-        self.assertNotEqual(ins("textbox", "Chat message")["form"], send["form"])
+        self.assertNotEqual(ins("textbox", "Chat message")["form"], search["form"])
         self.assertNotIn("form", ins("button", "Go"))                  # two text fields around it: no composer
         self.assertTrue(ins("textbox", "Chat message")["editable"])
         self.assertFalse(send["editable"])

@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Composer: a textbox in a div, no form</title>
+<div class=side><div contenteditable role=textbox aria-label="Search or start a new chat"></div></div>
+<footer>
+  <div role=button tabindex=0 aria-label="Attach" onclick="document.title = 'attach'">+</div>
+  <div id=msg contenteditable role=textbox aria-label="Type a message"></div>
+  <button onclick="sent.textContent = 'Sent: ' + msg.textContent">Send</button>
+</footer>
+<p id=sent></p>

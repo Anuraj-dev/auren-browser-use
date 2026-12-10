@@ -155,7 +155,8 @@ colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) w
 
 **`page.inspect`** `{tab, ref}` → `{role, name, editable, search, value?, form?, untrusted: true}`.
 `search`: a search box (Enter only searches). `value` is absent for password fields. `form`: an opaque id of the
-element's form or composer box, equal for elements that belong together (the `same_form` rule).
+element's form or composer box, equal for elements that belong together (the `same_form` rule); absent when
+the element has none, including when its form holds more than one text field.
 
 **`page.screenshot`** `{tab, labels?: false, format?: "png" | "jpeg", quality?}` →
 `{data (base64), mime, width, height, revision?, labeled?, note?}`. `labels` draws each ref of the session's
@@ -180,7 +181,21 @@ Every input method takes an optional `expect` (all parts optional, checked right
 {"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
 ```
 
-and returns `{…, observation, untrusted: true}`. An observation is
+- `url`: the tab's URL is exactly this.
+- `name`: the target's accessible name is exactly this (needs a `ref`).
+- `field` + `value`: the field `field` (a ref in the target's frame) holds exactly this text (a rich textbox is
+  compared with whitespace and quotes folded). `value` needs `field`.
+- `same_form`: needs a `ref` and `field`. The target and the field share a form or composer box that holds
+  exactly one text field. A form with two text fields is refused (`expect_failed`, `error.data.guard`
+  `same_form`, a message saying so): its button doesn't tell which field it sends. A composer box is the
+  largest box around the field with no other text field. Hidden, disabled and non-text inputs (checkbox, file,
+  button, ...) don't count, nor does a text field outside the box (a search box elsewhere on the page).
+
+A part that doesn't hold fails with `expect_failed`, nothing is sent, and `error.data.guard` names it. The
+parts are checked again inside the page on every input event the target receives: a change after the check
+stops the input (`guard: "changed"`, `applied: "unknown"`).
+
+Every input method returns `{…, observation, untrusted: true}`. An observation is
 `{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
 against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page

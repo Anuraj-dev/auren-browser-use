@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Composer: two textboxes in one form</title>
+<form role=search onsubmit="event.preventDefault()"><input type=search aria-label="Search chats"></form>
+<form onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + msg.value">
+  <input id=to aria-label="To">
+  <input id=msg aria-label="Message">
+  <button>Send</button>
+</form>
+<p id=sent></p>

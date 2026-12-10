@@ -1,0 +1,8 @@
+<!doctype html>
+<title>Composer: one input and a button</title>
+<form role=search onsubmit="event.preventDefault()"><input type=search aria-label="Search chats"></form>
+<form onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + msg.value">
+  <input id=msg aria-label="Message">
+  <button>Send</button>
+</form>
+<p id=sent></p>

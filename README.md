@@ -68,6 +68,14 @@ Tabs belong to a **session** (`-s`, default `cli`): a session can act only in ta
 closes a user's tab. Each agent's `abu mcp` gets a session of its own (like `claude-code-3f9a1c07`), so agents
 running side by side never touch each other's tabs; when an agent exits, its tabs stay open and become yours.
 
+While an agent works, the page shows its cursor: an arrow that glides to what it clicks, types into, hovers,
+drags or scrolls, a ring on each press, and the session's name beside it. It is drawn for you only: snapshots,
+diffs and screenshots leave it out, and clicks pass through it. To turn it off, in `~/.config/abu/config.toml`:
+
+```toml
+cursor = false   # default true
+```
+
 ### For agents (MCP)
 
 `abu setup agent <name>` adds it for you. By hand, in any MCP client:

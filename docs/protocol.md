@@ -79,7 +79,7 @@ Every page and input method takes `tab` (a Chrome tab id) and needs the tab held
 - `session`: the name that holds tabs (e.g. `"auren"`). Several connections may share one.
 - `identity`: `{key, browser, browser_name, user_data_dir, default_data_dir, profile_dir, profile_name, email}`.
   `email` is `""` when unknown.
-- `policy`: `{allow: [...], block: [...], upload_dirs: [...], idle_detach}` as enforced.
+- `policy`: `{allow: [...], block: [...], upload_dirs: [...], idle_detach, cursor}` as enforced.
 
 **`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [{tab, how}]}}`.
 `file_access`: whether "Allow access to file URLs" is on (uploads need it).
@@ -270,7 +270,7 @@ if it is a `download.*` event, and dropped otherwise. Methods only on this hop (
 `unknown_method`):
 
 - `identity.probe {nonce}` → `{version, email}`: writes the nonce to `chrome.storage.local`.
-- `policy.set {allow, block, upload_dirs, idle_detach}` → `{}`: sent after identity, before any client
+- `policy.set {allow, block, upload_dirs, idle_detach, cursor}` → `{}`: sent after identity, before any client
   request is forwarded.
 - `ping` → `{}`: the host's 20 s heartbeat, which keeps the service worker from going idle. Doesn't count as
   page work.

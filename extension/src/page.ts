@@ -3,6 +3,7 @@
  * site policy, the debugger, and no work while a JavaScript dialog blocks the page.
  */
 import { acting, fail } from "./errors";
+import * as cursor from "./cursor";
 import * as debug from "./debugger";
 import * as el from "./element";
 import { baseline, DEFAULT, observe, settle, take, watch } from "./observe";
@@ -186,7 +187,7 @@ export async function screenshot(tab: number, session: string, p: P) {
   const stop = await el.live(tab);
   let shot: { data: string };
   try {
-    shot = await el.send(tab, "Page.captureScreenshot", format === "jpeg" ? { format, quality } : { format }, 10_000);
+    shot = await cursor.hiddenDuring(tab, () => el.send(tab, "Page.captureScreenshot", format === "jpeg" ? { format, quality } : { format }, 10_000));
   } catch (e: any) {
     if (e?.code === "timeout") fail("timeout", "the tab didn't draw in 10 s: its window may be hidden or minimized; activate the tab or show its window, then try again");
     throw e;

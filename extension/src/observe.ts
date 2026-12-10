@@ -52,10 +52,14 @@ const QUIET = `function() {
   return new Promise(resolve => {
     let quiet, cap;
     const seen = new WeakMap();
+    // the agent's cursor (cursor.ts) coming in or going is not the page changing
+    const ours = n => n.nodeType === 1 && n.hasAttribute('abu-cursor');
+    const cursor = r => ours(r.target) || (r.type === 'childList' && [...r.addedNodes, ...r.removedNodes].every(ours));
     const done = settled => { obs.disconnect(); clearTimeout(quiet); clearTimeout(cap); resolve(settled); };
     const obs = new MutationObserver(records => {
       let news = false;
       for (const r of records) {
+        if (cursor(r)) continue;
         if (r.type !== 'attributes') { news = true; continue; }
         const n = (seen.get(r.target) || 0) + 1;
         seen.set(r.target, n);

@@ -114,7 +114,8 @@ as `opened`. Returns once the page has loaded, or after 10 s with `loading: true
 didn't load and the tab shows Chrome's error page; it is still held, and `page.navigate` can take it elsewhere.
 No HTTP status here: opening doesn't attach the debugger (the next `page.navigate` reports one).
 `group` (string): the title of the Chrome tab group the tab goes in (trimmed, at most 30 characters); without
-it, the session name without its random suffix (`claude-code-3f9a1c07` → `claude-code`). The result's `group` is
+it, the session name without its random suffix (`claude-code-3f9a1c07` → `claude-code`). A group with that title
+already in the window is joined; otherwise one is made. The result's `group` is
 `{title, color}`, or `null` when the tab couldn't be grouped (a non-normal window, or Chrome kept refusing
 edits for about a second). Grouping never fails the request.
 

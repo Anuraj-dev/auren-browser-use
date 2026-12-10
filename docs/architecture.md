@@ -124,8 +124,10 @@ removes them on exit only if they are still its own (same inode, same instance i
 - Tab groups: every tab a session opens or claims goes into a Chrome tab group in its window, titled by the
   `group` argument or by default the session name without its suffix. A claimed tab moves even out of a
   group the user made. `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId` (one flat key, so no title can collide
-  with an object's built-in keys); if that group
-  is gone (the user ungrouped or closed it) a new one is made. Tabs never move across windows, so one title can
+  with an object's built-in keys). Without a recorded group, or if it is gone (the user ungrouped or closed it),
+  the tab joins a group already in the window with exactly that title (an earlier run's, another agent's, the
+  user's), so a new run of an agent doesn't make a second "claude-code" group; only if there's none is a new
+  one made. Tabs never move across windows, so one title can
   have a group per window. A new group gets a random colour from Chrome's nine, preferring one no other group
   in the window uses. Group creation is serialised so parallel opens share one group. Grouping retries while
   Chrome refuses edits (a tab being dragged) for about a second, then gives up with `group: null`; it never

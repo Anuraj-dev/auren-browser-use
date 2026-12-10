@@ -248,10 +248,19 @@ class Groups(unittest.TestCase):
         self.addCleanup(self.sw, f"chrome.tabs.remove({b['tab']}).catch(() => 0)")
         self.assertNotEqual(self.truth(a["tab"])["group"], self.truth(b["tab"])["group"])
         self.assertEqual(self.truth(b["tab"])["title"], "fresh title")
-        c = self.open(self.b.url("blank.html?p=c"), group="constructor", new_tab=True)
-        d = other.call("tabs.open", url=self.b.url("blank.html?p=d"), group="constructor", new_tab=True)
-        self.addCleanup(self.sw, f"chrome.tabs.remove({d['tab']}).catch(() => 0)")
-        self.assertNotEqual(self.truth(c["tab"])["group"], self.truth(d["tab"])["group"], "sessions never share a group")
+        self.assertEqual(self.truth(a["tab"])["title"], "__proto__")
+
+    def test_a_group_with_the_title_already_in_the_window_is_joined(self):
+        a = self.open(self.b.url("blank.html?j=a"), group="shared job", new_tab=True)
+        later = self.b.new_connection("claude-code-0badf00d")              # the next run of an agent
+        self.addCleanup(later.close)
+        b = later.call("tabs.open", url=self.b.url("blank.html?j=b"), group="shared job", new_tab=True)
+        self.addCleanup(self.sw, f"chrome.tabs.remove({b['tab']}).catch(() => 0)")
+        self.assertEqual(self.truth(b["tab"])["group"], self.truth(a["tab"])["group"], "joined, not duplicated")
+        self.assertEqual(b["group"], a["group"])
+        c = later.call("tabs.open", url=self.b.url("blank.html?j=c"), group="another job", new_tab=True)
+        self.addCleanup(self.sw, f"chrome.tabs.remove({c['tab']}).catch(() => 0)")
+        self.assertNotEqual(self.truth(c["tab"])["group"], self.truth(a["tab"])["group"], "no such group: a new one")
 
     def test_tabs_stay_open_and_grouped_after_the_session_ends(self):
         p = subprocess.Popen([str(ABU), "mcp"], env=self.b.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

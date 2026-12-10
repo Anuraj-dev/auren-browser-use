@@ -285,8 +285,8 @@ async function edit<T>(f: () => Promise<T>): Promise<T | undefined> {
 let groupLock: Promise<unknown> = Promise.resolve();
 
 /**
- * Puts the tab in this session's group for `title` in the tab's own window (a tab never moves windows),
- * making the group if there's none there or the user closed it: a random colour, one no other group in that
+ * Puts the tab in the group titled `title` in the tab's own window (a tab never moves windows): the one this
+ * session made, else any group already there with that exact title, else a new one: a random colour, one no other group in that
  * window has when there's one left. Never fails the caller: null when it couldn't (app and popup windows
  * can't hold groups, or Chrome kept refusing).
  */
@@ -305,8 +305,16 @@ async function group(session: string, title: string, tab: number): Promise<Group
   if (w?.type !== "normal") return null;
   const k = groupKey(session, title, t.windowId);
   const known = groups[k];
-  const g = known === undefined ? null : await chrome.tabGroups.get(known).catch(() => null);
-  if (g && g.windowId === t.windowId) {
+  let g = known === undefined ? null : await chrome.tabGroups.get(known).catch(() => null);
+  if (!g || g.windowId !== t.windowId) {
+    // a group with this title already in the window (an earlier run's, another agent's, the user's): join it
+    g = (await chrome.tabGroups.query({ windowId: t.windowId })).find((x) => x.title === title) ?? null;
+    if (g) {
+      groups[k] = g.id;
+      await save();
+    }
+  }
+  if (g) {
     if (t.groupId !== g.id && (await edit(() => chrome.tabs.group({ groupId: g.id, tabIds: tab }))) === undefined) return null;
     return { title: g.title ?? "", color: g.color };
   }

@@ -19,7 +19,7 @@ const INSTRUCTIONS: &str = "abu drives the user's own browser; their tabs are th
 - Check `tabs` before opening: if the page you need (or what the user is working on) is already open, claim that tab instead of opening another. Claim a tab when the user tells you to.
 - Continue follow-up work in the tab you already hold (navigate it); `open` reuses a tab already showing the URL.
 - Pass `group` to open and claim: a short name for the job (e.g. \"flight search\"); your tabs are grouped under it.
-- Tabs stay open and grouped when you finish. Close only tabs you opened, and only if the user asks.";
+- When you finish, close tabs you opened that were only steps along the way (test pages, searches, pages you're done with). Leave open what the user will want: the result, and anything they'd come back to (a PR, a doc, a dashboard). Never close the user's tabs. If the user said to keep or close tabs, do that; when unsure, leave it open.";
 
 struct Tool {
     name: &'static str,
@@ -70,7 +70,7 @@ fn tools(coordinates: bool) -> Vec<Tool> {
         t("activate", "tabs.activate", "Show one of your tabs in its window (makes a tab in a hidden window draw, e.g. for screenshots).", json!({"tab": tab()}), &["tab"]),
         t("claim", "tabs.claim", "Take one of the user's tabs to work in, e.g. when the page you need is already open there or the user asks you to. It moves into your tab group; it stays theirs and is never closed.", json!({"tab": tab(), "group": s(GROUP)}), &["tab"]),
         t("release", "tabs.release", "Stop holding a tab.", json!({"tab": tab()}), &["tab"]),
-        t("close", "tabs.close", "Close a tab you opened (not a claimed one).", json!({"tab": tab()}), &["tab"]),
+        t("close", "tabs.close", "Close a tab you opened (not a claimed one): when the job is done, close the ones that were only steps along the way; leave the result and pages the user will want open.", json!({"tab": tab()}), &["tab"]),
         t("navigate", "page.navigate", "Go to a URL, or back, forward or reload. Give url or action. The result has http_status (e.g. 404), or net_error (e.g. net::ERR_NAME_NOT_RESOLVED) when the page didn't load.", json!({"tab": tab(), "url": s("Full URL"), "action": {"type": "string", "enum": ["back", "forward", "reload"]}}), &["tab"]),
         t("snapshot", "page.snapshot", "Read the page as an accessibility tree with refs for acting, once it has loaded. Interactive-only by default; set interactive=false for all text. On a big page, use find to get only the lines with some text (with the row or list item around each; the first 200 matches, `found` says how many there are), or ref to read only inside one element. find and ref read all text unless interactive=true.", json!({"tab": tab(), "interactive": b("Only interactive elements (default true, or false with find or ref)"), "max_chars": {"type": "integer", "description": "Cut the text here (default 20000)"}, "find": s("Only lines holding this text (any case)"), "ref": s("Only this element and what's inside it")}), &["tab"]),
         t("wait", "page.wait", "Wait until some text shows on the page (or, with gone, until it doesn't). Returns met and what changed.", json!({"tab": tab(), "text": s("Text to wait for"), "gone": b("Wait for it to go away instead"), "seconds": num("How long to wait, at most 60 (default 10)")}), &["tab", "text"]),
@@ -403,7 +403,7 @@ mod tests {
         let r = rpc(&mut p, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999"}})).unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         let ins = r["result"]["instructions"].as_str().unwrap();
-        assert!(ins.contains("claim") && ins.contains("group") && ins.lines().count() <= 6, "{ins}");
+        assert!(ins.contains("claim") && ins.contains("group") && ins.contains("leave it open") && ins.lines().count() <= 6, "{ins}");
         assert!(rpc(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         assert!(rpc(&mut p, json!({"jsonrpc": "2.0", "method": "nope"})).is_none());
         assert_eq!(rpc(&mut p, json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})).unwrap()["error"]["code"], -32601);

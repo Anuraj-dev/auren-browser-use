@@ -235,6 +235,8 @@ export async function turnEnd(session: string, keepCancel = false) {
     }).catch(() => false)));
   let changed = false;
   if (!keepCancel) for (const tab of [...cancelled]) if (sessionOf(tab) === session || tabs.includes(tab)) changed = cancelled.delete(tab) || changed;
+  // A kept Cancel stays in the turn, so the turn.end that does clear it finds it even if the tab was released.
+  if (keepCancel) for (const tab of tabs) if (cancelled.has(tab)) enterTurn(session, tab);
   if (changed) await journal();
   return { detached: tabs.filter((_, i) => results[i]) };
 }

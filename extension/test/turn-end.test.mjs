@@ -14,7 +14,7 @@ globalThis.chrome = {
     detach: async () => {},
     sendCommand: async () => ({}),
   },
-  tabs: { onRemoved: { addListener() {} }, query: async () => [{ id: 7 }] },
+  tabs: { onRemoved: { addListener() {} }, query: async () => [{ id: 7 }], get: async () => ({ id: 7 }) },
   storage: { session: { get: async () => ({ holds: { 7: { session: "s", how: "opened" } } }), set: async () => {} } },
 };
 
@@ -42,4 +42,15 @@ test("turn.end clears the user's Cancel, unless it keeps it", async () => {
   assert.deepEqual(debug.attachedTabs(), [7]);
   assert.deepEqual(await debug.turnEnd("s", true), { detached: [7] });
   assert.deepEqual(debug.attachedTabs(), []);
+
+  // A tab released after its Cancel: a kept Cancel stays in the session's turn, so a later turn.end finds it.
+  await debug.attach(7, "s");
+  handlers.detach({ tabId: 7 }, "canceled_by_user");
+  await tabs.release("s", 7);
+  await debug.turnEnd("s", true);
+  await debug.turnEnd("s", true);
+  await assert.rejects(debug.attach(7, "s"), { code: "user_cancelled" });
+  await debug.turnEnd("s");
+  await debug.attach(7, "s");
+  await debug.turnEnd("s");
 });

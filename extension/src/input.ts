@@ -77,10 +77,20 @@ async function pressed(armed: el.Armed, hadExpect: boolean): Promise<boolean> {
   return d.click || d.down;
 }
 
-/** The element at a viewport point, as a target (trusted coordinate clicks). */
-async function targetAt(tab: number, x: number, y: number, fs: Map<string, el.Frame>): Promise<el.Target> {
+/** The element at a viewport point, as a target, and what it is (coordinate clicks and hovers). */
+async function targetAt(tab: number, x: number, y: number, fs: Map<string, el.Frame>): Promise<{ t: el.Target; hit: el.Hit | null }> {
   const { frame: f, backendNodeId } = await el.frameAt(tab, fs, x, y);
-  return { ref: "", frameId: f.id, loaderId: f.loaderId, backendNodeId, role: "", name: "", shown: "", frame: f };
+  const t = { ref: "", frameId: f.id, loaderId: f.loaderId, backendNodeId, role: "", name: "", shown: "", frame: f };
+  return { t, hit: await el.describe(tab, f, backendNodeId) };
+}
+
+/** A viewport point given as x and y, or null when neither is; half a point is a bad request. */
+function pointOf(p: P, xk = "x", yk = "y"): { x: number; y: number } | null {
+  if (p[xk] === undefined && p[yk] === undefined) return null;
+  if (typeof p[xk] !== "number" || typeof p[yk] !== "number" || !Number.isFinite(p[xk]) || !Number.isFinite(p[yk])) {
+    fail("bad_request", `${xk} and ${yk} must both be numbers (viewport CSS pixels)`);
+  }
+  return { x: p[xk], y: p[yk] };
 }
 
 function armDownloads() {
@@ -115,15 +125,36 @@ const changedBefore = (hadExpect: boolean): never =>
     ? fail("expect_failed", "the element or the guarded field changed right before the input", "no", { guard: "changed" })
     : fail("stale_ref", "the element changed right before the input: take a new snapshot", "no");
 
+/**
+ * A real click on `ref` or at the point (x, y). A point click reports what it landed on (`hit`). With
+ * `force` (or `strategy: "script"`), the ref'd element is clicked by script even when something covers it
+ * or it isn't visible: the site lists and guards still hold, and the result says `forced` and, when known,
+ * what covered it (`covered_by`).
+ */
 export function click(tab: number, session: string, p: P) {
   const opts = clickOptions(p);
   if (p.strategy !== undefined && p.strategy !== "script") fail("bad_request", "strategy must be \"script\" or left out");
+  if (p.force !== undefined && typeof p.force !== "boolean") fail("bad_request", "force must be true or false");
+  const at = p.ref === undefined ? pointOf(p) : null;
+  const force = p.force === true;
+  if (force && p.ref === undefined) fail("bad_request", "force needs a ref; it doesn't apply to x, y");
+  if ((force || p.strategy === "script") && (opts.button !== "left" || opts.count !== 1 || opts.modifiers)) {
+    fail("bad_request", "a forced click is one left click without modifiers");
+  }
   return acting(async (sent) => {
     const fs = await el.frames(tab);
-    const byPoint = p.ref === undefined && typeof p.x === "number" && typeof p.y === "number";
-    const t = byPoint ? await targetAt(tab, p.x, p.y, fs) : await el.resolve(tab, p.ref, fs);
-    await el.checkExpect(tab, p.expect, byPoint ? null : t, fs); // early: before anything the page can see
-    const pt = p.strategy === "script" ? null : byPoint ? { x: p.x, y: p.y } : await el.aim(tab, t);
+    const pointed = at ? await targetAt(tab, at.x, at.y, fs) : null;
+    const t = pointed ? pointed.t : await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, at ? null : t, fs); // early: before anything the page can see
+    let coveredBy: unknown = null;
+    if (force) {
+      // what a real click would have hit, for the result; a forced click doesn't need the point
+      await el.aim(tab, t).catch((e) => {
+        if (!(e instanceof AbuError && e.code === "not_hit")) throw e;
+        coveredBy = (e.data as { covered_by?: unknown } | undefined)?.covered_by ?? null;
+      });
+    }
+    const pt = p.strategy === "script" || force ? null : at ?? (await el.aim(tab, t));
     if (pt) cursor.show(tab, session, { kind: "click", x: pt.x, y: pt.y, button: opts.button, count: opts.count });
     const page = (await chrome.tabs.get(tab)).url ?? "";
     const w = await watch(tab);
@@ -140,6 +171,11 @@ export function click(tab: number, session: string, p: P) {
         if ((await pressAt(tab, pt.x, pt.y, opts)) === "done") delivered = await pressed(armed, p.expect !== undefined);
       }
       const result: Record<string, unknown> = { delivered };
+      if (pointed) result.hit = pointed.hit;
+      if (force) {
+        result.forced = true;
+        if (coveredBy) result.covered_by = coveredBy;
+      }
       if (downloads) result.download = await awaitDownload(downloads, page);
       return await finish(tab, session, w, result);
     } finally {
@@ -435,7 +471,7 @@ export function type(tab: number, session: string, p: P) {
  * pointer events gets the moves themselves. Both points must be on screen at once.
  */
 export function drag(tab: number, session: string, p: P) {
-  const byPoint = p.to === undefined && typeof p.to_x === "number" && typeof p.to_y === "number";
+  const byPoint = p.to === undefined && pointOf(p, "to_x", "to_y") !== null;
   if (!byPoint && p.to === undefined) fail("bad_request", "input.drag needs to (a ref) or to_x and to_y");
   const hadExpect = p.expect !== undefined;
   return acting(async (sent) => {
@@ -494,7 +530,9 @@ export function drag(tab: number, session: string, p: P) {
       }
       down = false;
       await mouse("mouseReleased", to.x, to.y, { clickCount: 1 });
-      return await finish(tab, session, w, { delivered: true, html_drag: Boolean(data) });
+      const result: Record<string, unknown> = { delivered: true, html_drag: Boolean(data) };
+      if (!dst) result.dropped_on = await el.describePoint(tab, to.x, to.y, now).catch(() => null);
+      return await finish(tab, session, w, result);
     } finally {
       unlisten();
       if (down) {
@@ -521,6 +559,8 @@ export function scroll(tab: number, session: string, p: P) {
   if (p.direction !== "down" && p.direction !== "up") fail("bad_request", "direction must be \"down\" or \"up\"");
   const amount = p.amount ?? 0.9;
   if (typeof amount !== "number" || !(amount > 0 && amount <= 10)) fail("bad_request", "amount must be a number of viewports, above 0 and at most 10");
+  const at = p.ref === undefined ? pointOf(p) : null;
+  if (p.ref !== undefined && (p.x !== undefined || p.y !== undefined)) fail("bad_request", "give ref or x, y, not both");
   return acting(async (sent) => {
     const fs = await el.frames(tab);
     const main = el.mainFrame(fs);
@@ -532,8 +572,9 @@ export function scroll(tab: number, session: string, p: P) {
       ({ x, y, h } = await el.aim(tab, t));
       offsets = () => el.callOn<number>(tab, t, OFFSETS);
     } else {
+      // the wheel goes where the pointer is: the viewport's centre, or the point given (a map, a canvas)
       const vp = (await el.send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
-      [x, y, h] = [vp.clientWidth / 2, vp.clientHeight / 2, vp.clientHeight];
+      [x, y, h] = [at?.x ?? vp.clientWidth / 2, at?.y ?? vp.clientHeight / 2, vp.clientHeight];
       offsets = () => el.inFrame<number>(tab, main, `function() {
         const e = document.elementFromPoint(${x}, ${y}) || document.documentElement;
         return (${OFFSETS}).call(e);
@@ -543,11 +584,13 @@ export function scroll(tab: number, session: string, p: P) {
     cursor.show(tab, session, { kind: "scroll", x, y, dir: p.direction });
     const w = await watch(tab);
     let armed: el.Armed | null = null;
+    let hit: el.Hit | null = null;
     try {
       if (t) armed = await el.arm(tab, session, t, p.expect, { types: ["wheel"] });
       else {
         const now = await el.gate(tab, session);
-        await el.frameAt(tab, now, x, y); // the wheel goes to whatever frame is under the pointer
+        const { frame, backendNodeId } = await el.frameAt(tab, now, x, y); // the wheel goes to whatever frame is under the pointer
+        if (at) hit = await el.describe(tab, frame, backendNodeId);
         await el.checkExpect(tab, p.expect, null, now);
       }
       sent();
@@ -562,7 +605,9 @@ export function scroll(tab: number, session: string, p: P) {
         still = now === after ? still + 1 : 0;
         after = now;
       }
-      return { moved: after !== before, observation: await observe(session, tab, settled), untrusted: true };
+      const out: Record<string, unknown> = { moved: after !== before };
+      if (at) out.hit = hit;
+      return { ...out, observation: await observe(session, tab, settled), untrusted: true };
     } finally {
       w.stop();
       void armed?.off();
@@ -611,12 +656,15 @@ export function select(tab: number, session: string, p: P) {
   });
 }
 
+/** Moves the pointer over `ref`, or to the point (x, y), reporting what is there (`hit`). */
 export function hover(tab: number, session: string, p: P) {
+  const at = p.ref === undefined ? pointOf(p) : null;
   return acting(async (sent) => {
     const fs = await el.frames(tab);
-    const t = await el.resolve(tab, p.ref, fs);
-    await el.checkExpect(tab, p.expect, t, fs);
-    const { x, y } = await el.aim(tab, t);
+    const pointed = at ? await targetAt(tab, at.x, at.y, fs) : null;
+    const t = pointed ? pointed.t : await el.resolve(tab, p.ref, fs);
+    await el.checkExpect(tab, p.expect, at ? null : t, fs);
+    const { x, y } = at ?? (await el.aim(tab, t));
     cursor.show(tab, session, { kind: "hover", x, y });
     const w = await watch(tab);
     let armed: el.Armed | null = null;
@@ -624,7 +672,7 @@ export function hover(tab: number, session: string, p: P) {
       armed = await el.arm(tab, session, t, p.expect, { types: [] });
       sent();
       await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      return await finish(tab, session, w, {});
+      return await finish(tab, session, w, pointed ? { hit: pointed.hit } : {});
     } finally {
       w.stop();
       void armed?.off();

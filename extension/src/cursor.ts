@@ -9,7 +9,7 @@
  * fullscreen) that is aria-hidden and pointer-events: none, so snapshots and hit tests pass through it; the
  * settle observer skips it (observe.ts), and page.screenshot hides it while it captures.
  */
-import { generation, onCdpEvent } from "./debugger";
+import { generation, onCdpEvent, openDialog } from "./debugger";
 import { getPolicy } from "./policy";
 
 export type Act =
@@ -36,7 +36,8 @@ onCdpEvent((tab, method, p) => {
   if (method === "Page.frameNavigated" && !p.frame?.parentId) worlds.delete(tab);
 });
 
-const on = () => getPolicy()?.cursor === true;
+// Off by config, and never while a JS dialog freezes the page: its renderer would only queue the drawing.
+const on = (tab: number) => getPolicy()?.cursor === true && !openDialog(tab);
 
 /** One DevTools command that gives up after `ms` and leaves the attachment alone whatever happens. */
 function quick<T = any>(tab: number, method: string, params: object, ms = 1000): Promise<T> {
@@ -81,7 +82,7 @@ const tag = (session: string) => (session.length > 24 ? session.slice(0, 23) + "
 
 /** Shows `act` in the tab, if the cursor is on. Never waits, never throws. */
 export function show(tab: number, session: string, act: Act) {
-  if (!on()) return;
+  if (!on(tab)) return;
   const from = last.get(tab) ?? null;
   last.set(tab, act.kind === "drag" ? { x: act.to_x, y: act.to_y } : { x: act.x, y: act.y });
   void paint(tab, act, from, tag(session)).catch(() => {});
@@ -89,7 +90,7 @@ export function show(tab: number, session: string, act: Act) {
 
 /** Runs `capture` with the cursor out of the picture (at most 300 ms is spent hiding it; it shows again after). */
 export async function hiddenDuring<T>(tab: number, capture: () => Promise<T>): Promise<T> {
-  const hid = on() && (await paint(tab, { kind: "hide" }, null, "", 300).catch(() => undefined)) === true;
+  const hid = on(tab) && (await paint(tab, { kind: "hide" }, null, "", 300).catch(() => undefined)) === true;
   try {
     return await capture();
   } finally {

@@ -473,10 +473,59 @@ export async function hits(tab: number, t: Target, x: number, y: number): Promis
   return Boolean(h) && (await callOn(tab, t, "function(h) { return within(this, h); }", [h.object]));
 }
 
-/** Click point: centre of the visible part, which must be the element's. */
+/** What a pointer lands on, as an agent reads it. Page-derived: results carrying it are untrusted. */
+export interface Hit { role: string; name: string; ref?: string }
+
+// Roles that say nothing about what was hit: the walk goes on to the element around them.
+const BLAND = new Set(["generic", "none", "presentation", "StaticText", "InlineTextBox", "LineBreak", "paragraph", "LabelText"]);
+
+/**
+ * The element a node belongs to, as a snapshot would name it: the node or its nearest accessibility ancestor
+ * that has a ref (from an earlier snapshot) or a telling role. Null when the tree can't say (it never fails
+ * the action, but for an open dialog).
+ */
+export async function describe(tab: number, f: Frame, backendNodeId: number): Promise<Hit | null> {
+  const ax = await send(tab, "Accessibility.getPartialAXTree", { backendNodeId, fetchRelatives: true }).catch((e) => {
+    if (e.code === "dialog_open") throw e;
+    return null;
+  });
+  const nodes: any[] = ax?.nodes ?? [];
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const first = nodes.find((x) => x.backendDOMNodeId === backendNodeId);
+  let n = first;
+  for (let i = 0; n && i < 30; i++, n = byId.get(n.parentId)) {
+    const role = String(n.role?.value ?? "");
+    const r = n.backendDOMNodeId ? refs.refOf(tab, f.id, f.loaderId, n.backendDOMNodeId) : undefined;
+    if (r && r.role === role) return { role: r.shown, name: r.name.slice(0, 100), ref: r.ref };
+    if (role === "RootWebArea") break; // the document itself names nothing: say the hit was a plain element
+    if (!n.ignored && role && !BLAND.has(role)) return { role, name: String(n.name?.value ?? "").slice(0, 100) };
+  }
+  return first ? { role: String(first.role?.value || "generic"), name: "" } : null;
+}
+
+/**
+ * What a pointer at a viewport point of the top frame lands on (null: nothing abu can name). Nothing is read
+ * from a frame the site lists block.
+ */
+export async function describePoint(tab: number, x: number, y: number, fs?: Map<string, Frame>): Promise<Hit | null> {
+  const vp = (await send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
+  const hit = await send(tab, "DOM.getNodeForLocation", { x: Math.round(x + vp.pageX), y: Math.round(y + vp.pageY), includeUserAgentShadowDOM: false }).catch((e) => {
+    if (e.code === "dialog_open") throw e;
+    return null;
+  });
+  if (!hit) return null;
+  fs ??= await frames(tab);
+  const f = fs.get(hit.frameId);
+  return f && frameAllowed(f, fs) ? describe(tab, f, hit.backendNodeId) : null;
+}
+
+/** Click point: centre of the visible part, which must be the element's. When it isn't, says what covers it. */
 export async function aim(tab: number, t: Target) {
   const p = await visiblePoint(tab, t);
-  if (!(await hits(tab, t, p.x + p.sx, p.y + p.sy))) fail("not_hit", "something else covers the element at its click point", "no");
+  if (!(await hits(tab, t, p.x + p.sx, p.y + p.sy))) {
+    const by = await describePoint(tab, p.x, p.y);
+    fail("not_hit", "something else covers the element at its click point", "no", by ? { covered_by: by, untrusted: true } : undefined);
+  }
   return p;
 }
 

@@ -86,8 +86,10 @@ cursor = false   # default true
 
 The MCP server offers tabs, navigation, snapshots (whole, scoped to one element, or just the lines with some
 text), waiting for text, clicks, typing, keys, scrolling, selects, hover, drag and drop, dialogs, uploads and
-screenshots, and wraps everything that comes from a page as untrusted data. It doesn't offer running page
-scripts, coordinate clicks (unless `mcp_coordinates = true` in config.toml) or raw protocol calls.
+screenshots, and wraps everything that comes from a page as untrusted data. Agents click by ref; for canvases
+and maps they can click, hover, scroll and drop at a point (`x`, `y`), and every point action says what it hit.
+A ref click that something covers can be retried with `force: true`. It doesn't offer running page scripts,
+raw protocol calls, cookies or storage.
 
 ### From Python
 
@@ -104,7 +106,14 @@ print(b.call("page.snapshot", tab=tab, interactive=True)["snapshot"])
 
 - Sockets live in `$XDG_RUNTIME_DIR/abu` (0700, sockets 0600, peer uid checked). Nothing listens on the network.
 - Site lists in `~/.config/abu/config.toml`: `block = ["bank.com"]`, `allow = [...]`; `upload_dirs` names the
-  folders files may be uploaded from (`~/Downloads` by default; `abu setup uploads off|downloads|full`).
+  folders files may be uploaded from (`~/Downloads` by default; `abu setup uploads off|downloads|full`);
+  `mcp_coordinates = false` keeps MCP agents to refs (no point clicks). For example:
+
+  ```toml
+  block = ["bank.com"]
+  upload_dirs = ["~/Downloads"]
+  mcp_coordinates = true   # the default; false: agents act by ref only
+  ```
 - Page text is marked untrusted; password values are never returned; guarded actions (`expect`) re-check the
   page right before the input is sent.
 - The trust boundary is your user account: abu protects against web pages and misled agents, not against

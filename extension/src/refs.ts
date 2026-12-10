@@ -31,6 +31,10 @@ export function joinText(parts: string[]): string {
 
 export const lookup = (tab: number, ref: string): Ref | undefined => maps.get(tab)?.byRef.get(ref);
 
+/** The ref a snapshot gave this node, if any (it may be stale: callers compare the role). */
+export const refOf = (tab: number, frameId: string, loaderId: string, node: number): Ref | undefined =>
+  maps.get(tab)?.byKey.get(key(frameId, loaderId, node));
+
 /** A closed tab's refs. Its counter stays: tab ids aren't reused, and a ref is never minted twice anyway. */
 export const forget = (tab: number) => maps.delete(tab);
 

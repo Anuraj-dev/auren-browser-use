@@ -40,6 +40,13 @@ pub enum Answer {
 }
 
 #[derive(Clone, ValueEnum)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, ValueEnum)]
 pub enum Dir {
     Down,
     Up,
@@ -94,9 +101,29 @@ pub enum Cmd {
     },
     /// Describe one element.
     Inspect { tab: u64, r#ref: String },
-    /// Click an element.
-    Click { tab: u64, r#ref: String, /// Wait for a download the click starts
-        #[arg(long)] download: bool },
+    /// Click an element, or a viewport point with --x and --y.
+    Click {
+        tab: u64,
+        #[arg(required_unless_present = "x")]
+        r#ref: Option<String>,
+        /// Viewport x in CSS pixels, instead of a ref
+        #[arg(long, requires = "y", conflicts_with = "ref", allow_negative_numbers = true)]
+        x: Option<f64>,
+        /// Viewport y in CSS pixels
+        #[arg(long, requires = "x", allow_negative_numbers = true)]
+        y: Option<f64>,
+        #[arg(long, value_enum, default_value = "left")]
+        button: Button,
+        /// Clicks in a row (2: double-click)
+        #[arg(long, default_value_t = 1)]
+        count: u8,
+        /// Click the ref by script even if something covers it
+        #[arg(long, conflicts_with = "x")]
+        force: bool,
+        /// Wait for a download the click starts
+        #[arg(long)]
+        download: bool,
+    },
     /// Type into a field.
     Type {
         tab: u64,
@@ -204,8 +231,26 @@ fn request(cmd: &Cmd) -> Result<(&'static str, Value), CallError> {
         }
         Cmd::Wait { tab, text, gone, seconds } => ("page.wait", json!({"tab": tab, "text": text, "gone": gone, "seconds": seconds})),
         Cmd::Inspect { tab, r#ref } => ("page.inspect", json!({"tab": tab, "ref": r#ref})),
-        Cmd::Click { tab, r#ref, download } => {
-            let mut p = json!({"tab": tab, "ref": r#ref});
+        Cmd::Click { tab, r#ref, x, y, button, count, force, download } => {
+            let mut p = match (r#ref, x, y) {
+                (Some(r), ..) => json!({"tab": tab, "ref": r}),
+                (None, Some(x), Some(y)) => json!({"tab": tab, "x": x, "y": y}),
+                _ => unreachable!("clap requires a ref or both of --x and --y"),
+            };
+            let button = match button {
+                Button::Left => "left",
+                Button::Right => "right",
+                Button::Middle => "middle",
+            };
+            if button != "left" {
+                p["button"] = json!(button);
+            }
+            if *count != 1 {
+                p["count"] = json!(count);
+            }
+            if *force {
+                p["force"] = json!(true);
+            }
             if *download {
                 p["expect_download"] = json!(true);
             }

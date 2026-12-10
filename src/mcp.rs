@@ -1,5 +1,6 @@
 //! `abu mcp`: MCP over stdio (JSON-RPC 2.0, one object per line). Offers the safe subset of the protocol:
-//! no page.eval, script strategy or raw calls, and coordinate clicks only when config.toml turns them on.
+//! no page.eval, raw strategy or raw calls, no cookies or storage. Coordinate clicks, drops, hovers and wheels
+//! are on unless config.toml turns them off (docs/decisions/0010); `force` clicks a covered ref by script.
 
 use crate::cli::{Opts, connect, ls_text, render};
 use crate::client::{CallError, Conn, Target, connections};
@@ -26,16 +27,31 @@ fn tools(coordinates: bool) -> Vec<Tool> {
     let expect = || json!({"type": "object", "description": "Guard checked right before the input is sent; the action is refused if it doesn't hold", "properties": {"url": {"type": "string"}, "name": {"type": "string", "description": "The element's accessible name"}, "field": {"type": "string", "description": "Ref of a field that must hold `value`"}, "value": {"type": "string"}, "same_form": {"type": "boolean", "description": "The element and `field` belong to one form"}}});
     let t = |name, method, desc, props: Value, required| Tool { name, method, desc, props, required };
     let num = |d: &str| json!({"type": "number", "description": d});
-    let mut click = json!({"tab": tab(), "ref": r(), "button": {"type": "string", "enum": ["left", "right", "middle"]}, "count": {"type": "integer", "description": "1 or 2"}, "expect_download": b("Wait up to 60 s for a download this click starts"), "expect": expect()});
+    let mut click = json!({"tab": tab(), "ref": r(), "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left; right opens context menus)"}, "count": {"type": "integer", "description": "Clicks in a row: 2 is a double-click (default 1)"}, "force": b("Click the ref by script even though something covers it or it isn't visible. Only after a normal click failed with not_hit; left single click only, never with x, y"), "expect_download": b("Wait up to 60 s for a download this click starts"), "expect": expect()});
     let mut drag = json!({"tab": tab(), "ref": r(), "to": s("Ref of the element to drop on"), "expect": expect()});
-    let (mut click_desc, mut click_req) = ("Click an element. Returns what changed on the page. Check `applied` on errors before retrying.", &["tab", "ref"][..]);
+    let mut hover = json!({"tab": tab(), "ref": r()});
+    let mut scroll = json!({"tab": tab(), "direction": {"type": "string", "enum": ["down", "up"]}, "amount": {"type": "number", "description": "Viewports (default 0.9)"}, "ref": r()});
+    let mut click_desc = "Click an element by ref (from snapshot). Returns what changed on the page. button right/middle and count 2 (double-click) are options. If it fails with not_hit because something covers the element (covered_by says what), close that first, or retry with force: true. Check `applied` on errors before retrying.";
+    let (mut click_req, mut hover_req, mut drag_desc, mut hover_desc, mut scroll_desc) = (
+        &["tab", "ref"][..],
+        &["tab", "ref"][..],
+        "Drag an element and drop it on another (both must fit on screen together). Drop targets that aren't controls (a named region, list or table) have refs in a full snapshot (interactive=false). Works for HTML drag and drop and pointer-driven drags.",
+        "Move the pointer over an element.",
+        "Scroll the page, or the scrollable element ref, by viewports.",
+    );
     if coordinates {
-        click["x"] = num("Instead of ref: viewport x in CSS pixels (for canvases)");
-        click["y"] = num("Instead of ref: viewport y in CSS pixels");
+        let point = |what: &str| (num(&format!("Instead of ref: viewport x in CSS pixels {what}")), num("Viewport y in CSS pixels"));
+        (click["x"], click["y"]) = point("to click at");
+        (hover["x"], hover["y"]) = point("to move the pointer to");
+        (scroll["x"], scroll["y"]) = point("where the wheel turns (a map, a canvas, a pane)");
         drag["to_x"] = num("Instead of to: viewport x to drop at");
         drag["to_y"] = num("Instead of to: viewport y to drop at");
-        click_desc = "Click an element (ref), or a point (x, y) where there is no ref, like a canvas. Returns what changed on the page. Check `applied` on errors before retrying.";
+        click_desc = "Click an element by ref (from snapshot); prefer refs. Use x, y (viewport CSS pixels, e.g. from a screenshot) only for what has no ref: canvases, maps, drawings. A point click returns `hit`, what it landed on (role, name, ref if any): check it to catch a miss. button right/middle and count 2 (double-click) are options. If a ref click fails with not_hit because something covers the element (covered_by says what), close that first, or retry with force: true. Check `applied` on errors before retrying.";
         click_req = &["tab"];
+        hover_req = &["tab"];
+        drag_desc = "Drag an element and drop it on another ref, or at to_x, to_y (viewport CSS pixels, for canvases; the result's dropped_on says what is there). Both must fit on screen together. Drop targets that aren't controls (a named region, list or table) have refs in a full snapshot (interactive=false). Works for HTML drag and drop and pointer-driven drags.";
+        hover_desc = "Move the pointer over an element by ref, or to a point x, y where there is no ref (returns `hit`, what is there).";
+        scroll_desc = "Scroll the page, the scrollable element ref, or whatever is under the point x, y (a map or pane without a ref), by viewports.";
     }
     vec![
         t("browsers", "", "List the connected browser profiles you can pick with `browser`.", json!({}), &[]),
@@ -52,10 +68,10 @@ fn tools(coordinates: bool) -> Vec<Tool> {
         t("click", "input.click", click_desc, click, click_req),
         t("type", "input.type", "Type text into a field and read it back. Replaces the field's content unless replace=false. Date, time, colour and range fields take their value as 2024-12-31, 13:45, #12ab34 or a number.", json!({"tab": tab(), "ref": r(), "text": s("Text to type"), "replace": b("Replace existing content (default true)"), "submit": b("Press Enter afterwards if the text was entered correctly"), "expect": expect()}), &["tab", "ref", "text"]),
         t("press", "input.press", "Press one key combination, e.g. Enter, Escape, Control+A. With ref, only if focus is in that field.", json!({"tab": tab(), "keys": s("One combination"), "ref": r(), "expect": expect()}), &["tab", "keys"]),
-        t("scroll", "input.scroll", "Scroll the page, or the scrollable element ref, by viewports.", json!({"tab": tab(), "direction": {"type": "string", "enum": ["down", "up"]}, "amount": {"type": "number", "description": "Viewports (default 0.9)"}, "ref": r()}), &["tab", "direction"]),
+        t("scroll", "input.scroll", scroll_desc, scroll, &["tab", "direction"]),
         t("select", "input.select", "Choose options of a select element by value or label.", json!({"tab": tab(), "ref": r(), "values": {"type": "array", "items": {"type": "string"}}, "expect": expect()}), &["tab", "ref", "values"]),
-        t("hover", "input.hover", "Move the pointer over an element.", json!({"tab": tab(), "ref": r()}), &["tab", "ref"]),
-        t("drag", "input.drag", "Drag an element and drop it on another (both must fit on screen together). Drop targets that aren't controls (a named region, list or table) have refs in a full snapshot (interactive=false). Works for HTML drag and drop and pointer-driven drags.", drag, &["tab", "ref"]),
+        t("hover", "input.hover", hover_desc, hover, hover_req),
+        t("drag", "input.drag", drag_desc, drag, &["tab", "ref"]),
         t("screenshot", "page.screenshot", "Screenshot of the viewport as a PNG image.", json!({"tab": tab(), "labels": b("Draw each ref of the last snapshot on the image")}), &["tab"]),
         t("dialog", "dialog.answer", "Answer a JavaScript dialog (the id comes from a dialog_open error or event).", json!({"tab": tab(), "dialog": s("Dialog id"), "accept": b("Accept (true) or dismiss"), "text": s("Text for a prompt")}), &["tab", "dialog", "accept"]),
         t("upload", "files.set", "Set files on a file input (ref) or a file chooser (chooser). Paths must be absolute and in the allowed folders.", json!({"tab": tab(), "ref": r(), "chooser": s("Chooser id from a filechooser event"), "paths": {"type": "array", "items": {"type": "string"}}}), &["tab", "paths"]),
@@ -134,7 +150,7 @@ fn events_text(events: &[Value], only_notable: bool, last: usize) -> Option<Stri
 /// Connections by key, opened on first use.
 struct Pool {
     default: Target,
-    /// config.toml `mcp_coordinates`: click and drag take viewport points too.
+    /// config.toml `mcp_coordinates` (default on): click, hover, scroll and drag take viewport points too.
     coordinates: bool,
     session: String,
     /// Set with `-s`; otherwise each server gets its own session, named after the agent at `initialize`.
@@ -324,6 +340,7 @@ pub fn run(o: &Opts) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     fn pool() -> Pool {
         Pool { default: Target::default(), coordinates: false, session: "t".into(), named: true, conns: HashMap::new() }
@@ -372,21 +389,44 @@ mod tests {
         let r = rpc(&mut p, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).unwrap();
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"snapshot") && names.contains(&"events") && !names.iter().any(|n| n.contains("eval") || *n == "call"));
-        for t in tools(false) {
-            for forbidden in ["x", "y", "to_x", "to_y", "strategy", "expression"] {
-                assert!(t.props.get(forbidden).is_none(), "{} offers {forbidden}", t.name);
+        // Never over MCP, whatever config.toml says: raw strategy, page scripts, cookies, storage.
+        for coordinates in [false, true] {
+            for t in tools(coordinates) {
+                for forbidden in ["strategy", "expression", "cookies", "storage"] {
+                    assert!(t.props.get(forbidden).is_none(), "{} offers {forbidden}", t.name);
+                }
+                assert!(!t.name.contains("cookie") && !t.name.contains("storage") && !t.method.starts_with("page.eval"), "{}", t.name);
             }
         }
-        for t in tools(true) {
-            assert!(t.props.get("strategy").is_none() && t.props.get("expression").is_none(), "{}", t.name);
+        // Coordinates are on by default: points for click, hover and scroll, drops for drag.
+        let get = |ts: &[Tool], n: &str| ts.iter().find(|t| t.name == n).unwrap().props.clone();
+        let on = tools(Config::default().mcp_coordinates);
+        for n in ["click", "hover", "scroll"] {
+            assert!(get(&on, n).get("x").is_some() && get(&on, n).get("y").is_some(), "{n} lacks x, y");
         }
-        let opted = tools(true);
-        let click = opted.iter().find(|t| t.name == "click").unwrap();
-        assert!(click.props.get("x").is_some() && click.required == ["tab"]);
-        assert!(opted.iter().find(|t| t.name == "drag").unwrap().props.get("to_x").is_some());
+        assert!(get(&on, "drag").get("to_x").is_some() && get(&on, "drag").get("to_y").is_some());
+        assert_eq!(on.iter().find(|t| t.name == "click").unwrap().required, ["tab"]);
+        assert_eq!(on.iter().find(|t| t.name == "hover").unwrap().required, ["tab"]);
+        // force is offered with or without coordinates
+        for coordinates in [false, true] {
+            assert_eq!(get(&tools(coordinates), "click")["force"]["type"], "boolean");
+        }
         for n in ["click", "type", "press", "select", "drag"] {
             assert!(tools(false).iter().find(|t| t.name == n).unwrap().props.get("expect").is_some(), "{n} lacks expect");
         }
+    }
+
+    #[test]
+    fn config_can_turn_coordinates_off() {
+        let off: Config = toml::from_str("mcp_coordinates = false").unwrap();
+        let ts = tools(off.mcp_coordinates);
+        for t in &ts {
+            for k in ["x", "y", "to_x", "to_y"] {
+                assert!(t.props.get(k).is_none(), "{} offers {k}", t.name);
+            }
+        }
+        assert_eq!(ts.iter().find(|t| t.name == "click").unwrap().required, ["tab", "ref"]);
+        assert_eq!(ts.iter().find(|t| t.name == "hover").unwrap().required, ["tab", "ref"]);
     }
 
     #[test]

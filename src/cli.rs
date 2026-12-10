@@ -50,6 +50,8 @@ pub enum Button {
 pub enum Dir {
     Down,
     Up,
+    Left,
+    Right,
 }
 
 #[derive(Subcommand)]
@@ -267,7 +269,12 @@ fn request(cmd: &Cmd) -> Result<(&'static str, Value), CallError> {
             ("input.press", p)
         }
         Cmd::Scroll { tab, direction, r#ref } => {
-            let d = if matches!(direction, Dir::Up) { "up" } else { "down" };
+            let d = match direction {
+                Dir::Down => "down",
+                Dir::Up => "up",
+                Dir::Left => "left",
+                Dir::Right => "right",
+            };
             let mut p = json!({"tab": tab, "direction": d});
             if let Some(r) = r#ref {
                 p["ref"] = json!(r);
@@ -379,8 +386,10 @@ pub fn render(method: &str, result: &Value) -> String {
             if result["loading"] == true {
                 out.push("[the page is still loading: this may be part of it]".to_owned());
             }
-            if let Some(n) = result["found"].as_u64() {
-                out.push(format!("[found {n}]"));
+            match result["found"].as_u64() {
+                Some(n) if result["more"] == true => out.push(format!("[found {n}, showing the first 200: narrow find, or read a part with ref]")),
+                Some(n) => out.push(format!("[found {n}]")),
+                None => {}
             }
             out.push(s.to_owned());
             if result["truncated"] == true {
@@ -425,6 +434,13 @@ mod tests {
     fn observation_text_wins() {
         let r = json!({"check": "differs", "value": "old", "delivered": false, "observation": {"kind": "diff", "revision": 3, "settled": true, "text": "@@ x"}});
         assert_eq!(render("input.type", &r), "check: differs\nvalue: old\ndelivered: false\nobservation: diff, revision 3, settled true\n@@ x");
+    }
+
+    #[test]
+    fn find_says_when_matches_were_left_out() {
+        let r = |found: u64, more: bool| json!({"snapshot": "- text: \"x\"", "found": found, "more": more});
+        assert_eq!(render("page.snapshot", &r(3, false)), "[found 3]\n- text: \"x\"");
+        assert!(render("page.snapshot", &r(1500, true)).starts_with("[found 1500, showing the first 200: "));
     }
 }
 

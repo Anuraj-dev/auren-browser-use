@@ -17,9 +17,56 @@ async function dispatch(tab: number, method: string, params: object): Promise<bo
   return (await el.orDialog(tab, cdp(tab, method, params))) !== el.DIALOG;
 }
 
-async function finish<T extends object>(tab: number, session: string, w: Watch, result: T, expectNav = false) {
+/** `submit`: the action may have sent a form; if the page stayed put, the fields that kept it back are reported. */
+async function finish<T extends object>(tab: number, session: string, w: Watch, result: T, expectNav = false, submit?: Submit) {
   const settled = await settle(tab, w, expectNav);
-  return { ...result, observation: await observe(session, tab, settled), untrusted: true };
+  const invalid = submit && !w.nav ? await invalidFields(tab, submit) : null;
+  return { ...result, ...(invalid ? { invalid } : {}), observation: await observe(session, tab, settled), untrusted: true };
+}
+
+/**
+ * The fields that keep a form from being sent: on a submit the browser checks every field and sends nothing
+ * while one fails (required, pattern, type=email...). `click`: `this` must be the form's submit button (or in
+ * it); `field`: `this` is the input Enter went to; `focused`: the focused input. Null when no submit was
+ * attempted or nothing is invalid. Checked by `validity`, which fires no events.
+ */
+const INVALID = `function(kind) {
+  const el = kind === 'focused' ? deepActive() : kind === 'field' ? (box(this) || this) : this;
+  if (!el || !el.closest) return null;
+  let form = el.form;
+  if (kind === 'click') {
+    const b = el.closest('button, input[type=submit], input[type=image]');
+    if (!b || !b.form || (b.tagName === 'BUTTON' && b.type !== 'submit') || b.formNoValidate) return null;
+    form = b.form;
+  } else if (el.tagName !== 'INPUT') return null; // Enter sends a form only from an input
+  if (!form || form.noValidate) return null;
+  const bad = [...form.elements].filter(e => e.willValidate && !e.validity.valid);
+  return bad.length ? bad.slice(0, 10) : null;
+}`;
+
+type Submit = { kind: "click" | "field"; t: el.Target } | { kind: "focused" };
+
+/** What the page says about each field that blocked a submit: its ref (if a snapshot gave it one), name and message. */
+async function invalidFields(tab: number, s: Submit): Promise<{ ref?: string; role: string; name: string; message: string }[] | null> {
+  try {
+    const frame = s.kind === "focused" ? el.mainFrame(await el.frames(tab)) : s.t.frame;
+    const list = s.kind === "focused"
+      ? await el.inFrame(tab, frame, `function() { return (${INVALID}).call(null, 'focused'); }`, false)
+      : await el.callOn(tab, s.t, INVALID, [s.kind], false);
+    if (list?.subtype !== "array") return null;
+    const props = (await el.send(tab, "Runtime.getProperties", { objectId: list.objectId, ownProperties: true })).result as any[];
+    const out = [];
+    for (const p of props.filter((x) => /^\d+$/.test(x.name) && x.value?.objectId)) {
+      const objectId = p.value.objectId;
+      const { node } = await el.send(tab, "DOM.describeNode", { objectId });
+      const msg = await el.send(tab, "Runtime.callFunctionOn", { objectId, functionDeclaration: "function() { return this.validationMessage; }", returnByValue: true });
+      const hit = await el.describe(tab, frame, node.backendNodeId);
+      out.push({ ...(hit?.ref ? { ref: hit.ref } : {}), role: hit?.role ?? "", name: hit?.name ?? "", message: String(msg.result?.value ?? "").slice(0, 300) });
+    }
+    return out.length ? out : null;
+  } catch {
+    return null; // a report about the page: never fails the action that already ran
+  }
 }
 
 const MODIFIERS: Record<string, [number, string, string, number]> = {
@@ -177,7 +224,7 @@ export function click(tab: number, session: string, p: P) {
         if (coveredBy) result.covered_by = coveredBy;
       }
       if (downloads) result.download = await awaitDownload(downloads, page);
-      return await finish(tab, session, w, result);
+      return await finish(tab, session, w, result, false, { kind: "click", t });
     } finally {
       downloads?.stop();
       w.stop();
@@ -287,7 +334,8 @@ export function press(tab: number, session: string, p: P) {
       }
       sent();
       if ((await pressKey(tab, k)) && armed) await keysLanded(armed, p.expect !== undefined);
-      return await finish(tab, session, w, {});
+      const enter = k.key === "Enter" && !k.modifiers;
+      return await finish(tab, session, w, {}, false, enter ? (t ? { kind: "field", t } : { kind: "focused" }) : undefined);
     } finally {
       w.stop();
       void armed?.off();
@@ -450,12 +498,13 @@ export function type(tab: number, session: string, p: P) {
       }
       const result: Record<string, unknown> = { check: got.r };
       if (got.r === "differs" && !secret) result.value = got.now!.slice(0, 4000);
-      if (submit && got.r === "ok") {
+      const entered = submit && got.r === "ok";
+      if (entered) {
         if ((await focusOf(true)) !== "in") fail("not_focused", "typed, but the focus left the field before Enter", "yes");
         await focusGate();
         if (await pressKey(tab, parseKeys("Enter"))) await keysLanded(armed, hadExpect);
       }
-      return await finish(tab, session, w, result);
+      return await finish(tab, session, w, result, false, entered ? { kind: "field", t } : undefined);
     } finally {
       w.stop();
       void armed?.off();
@@ -556,7 +605,8 @@ const OFFSETS = `function() {
 }`;
 
 export function scroll(tab: number, session: string, p: P) {
-  if (p.direction !== "down" && p.direction !== "up") fail("bad_request", "direction must be \"down\" or \"up\"");
+  if (!["down", "up", "left", "right"].includes(p.direction)) fail("bad_request", "direction must be \"down\", \"up\", \"left\" or \"right\"");
+  const sideways = p.direction === "left" || p.direction === "right";
   const amount = p.amount ?? 0.9;
   if (typeof amount !== "number" || !(amount > 0 && amount <= 10)) fail("bad_request", "amount must be a number of viewports, above 0 and at most 10");
   const at = p.ref === undefined ? pointOf(p) : null;
@@ -564,17 +614,17 @@ export function scroll(tab: number, session: string, p: P) {
   return acting(async (sent) => {
     const fs = await el.frames(tab);
     const main = el.mainFrame(fs);
-    let x: number, y: number, h: number;
+    let x: number, y: number, h: number, wd: number;
     let offsets: () => Promise<number>;
     const t = p.ref !== undefined ? await el.resolve(tab, p.ref, fs) : null;
     await el.checkExpect(tab, p.expect, t, fs);
     if (t) {
-      ({ x, y, h } = await el.aim(tab, t));
+      ({ x, y, h, w: wd } = await el.aim(tab, t));
       offsets = () => el.callOn<number>(tab, t, OFFSETS);
     } else {
       // the wheel goes where the pointer is: the viewport's centre, or the point given (a map, a canvas)
       const vp = (await el.send(tab, "Page.getLayoutMetrics")).cssVisualViewport;
-      [x, y, h] = [at?.x ?? vp.clientWidth / 2, at?.y ?? vp.clientHeight / 2, vp.clientHeight];
+      [x, y, h, wd] = [at?.x ?? vp.clientWidth / 2, at?.y ?? vp.clientHeight / 2, vp.clientHeight, vp.clientWidth];
       offsets = () => el.inFrame<number>(tab, main, `function() {
         const e = document.elementFromPoint(${x}, ${y}) || document.documentElement;
         return (${OFFSETS}).call(e);
@@ -594,7 +644,9 @@ export function scroll(tab: number, session: string, p: P) {
         await el.checkExpect(tab, p.expect, null, now);
       }
       sent();
-      await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: Math.round((p.direction === "down" ? 1 : -1) * amount * h) });
+      const sign = p.direction === "down" || p.direction === "right" ? 1 : -1;
+      const delta = Math.round(sign * amount * (sideways ? wd : h));
+      await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: sideways ? delta : 0, deltaY: sideways ? 0 : delta });
       if (armed) el.delivered(await armed.state(), p.expect !== undefined);
       const settled = await settle(tab, w);
       // Wheel scrolling is animated: read until the offsets hold still for 200 ms (at most 2 s).
@@ -623,7 +675,7 @@ const SELECT = (holds: string) => `function(values) {
     const o = opts.find(o => o.value === v) || opts.find(o => o.label.trim() === v.trim() || o.text.trim() === v.trim());
     o ? pick.push(o) : missing.push(v);
   }
-  if (missing.length) return {missing};
+  if (missing.length) return {missing, options: opts.slice(0, 30).map(o => o.value === o.label ? o.label : {label: o.label, value: o.value}), count: opts.length};
   if (!this.multiple && pick.length !== 1) return {error: 'single'};
   if (this.multiple) opts.forEach(o => { o.selected = pick.includes(o); });
   else pick[0].selected = true;
@@ -647,7 +699,12 @@ export function select(tab: number, session: string, p: P) {
       if (r.changed) changedBefore(p.expect !== undefined);
       if (r.error === "not_select") fail("bad_request", "input.select works on <select> elements only", "no");
       if (r.error === "single") fail("bad_request", "that select takes exactly one value", "no");
-      if (r.missing) fail("bad_request", "no option matches one of the values", "no", { missing: r.missing });
+      if (r.missing) {
+        // the options there are (the first 30), so the next try can pick one
+        const data: Record<string, unknown> = { missing: r.missing, options: r.options, untrusted: true };
+        if (r.count > r.options.length) data.more_options = r.count - r.options.length;
+        fail("bad_request", "no option matches one of the values: options lists the ones there are", "no", data);
+      }
       return await finish(tab, session, w, { selected: r.selected });
     } finally {
       w.stop();

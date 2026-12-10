@@ -16,7 +16,7 @@ export type Act =
   | { kind: "click"; x: number; y: number; button?: string; count?: number }
   | { kind: "hover" | "type"; x: number; y: number }
   | { kind: "drag"; x: number; y: number; to_x: number; to_y: number }
-  | { kind: "scroll"; x: number; y: number; dir: "up" | "down" };
+  | { kind: "scroll"; x: number; y: number; dir: "up" | "down" | "left" | "right" };
 
 type Paint = Act | { kind: "hide" } | { kind: "show" };
 
@@ -280,15 +280,17 @@ function painter(a: Paint, from: { x: number; y: number } | null, label: string)
     ring(a.to_x, a.to_y, release, false, 34);
   } else if (a.kind === "scroll") {
     // two chevrons running the way the page goes
-    const down = a.dir === "down";
+    const fwd = a.dir === "down" || a.dir === "right", side = a.dir === "left" || a.dir === "right";
     for (let i = 0; i < 2; i++) {
-      const v = svg(s.fx, 22, 12, { left: `${a.x - 11}px`, top: `${a.y + (down ? 26 : -38)}px`, opacity: "0" });
-      const pts = down ? "3,3 11,9 19,3" : "3,9 11,3 19,9";
+      const [w, h] = side ? [12, 22] : [22, 12];
+      const at = side ? { left: `${a.x + (fwd ? 26 : -38)}px`, top: `${a.y - 11}px` } : { left: `${a.x - 11}px`, top: `${a.y + (fwd ? 26 : -38)}px` };
+      const v = svg(s.fx, w, h, { ...at, opacity: "0" });
+      const pts = side ? (fwd ? "3,3 9,11 3,19" : "9,3 3,11 9,19") : fwd ? "3,3 11,9 19,3" : "3,9 11,3 19,9";
       shape(v, "polyline", { points: pts, fill: "none", stroke: "#fff", "stroke-width": "5", "stroke-linecap": "round", "stroke-linejoin": "round" });
       shape(v, "polyline", { points: pts, fill: "none", stroke: INK, "stroke-width": "2.6", "stroke-linecap": "round", "stroke-linejoin": "round" });
-      const dy = down ? 16 : -16;
-      once(v, [{ opacity: 0, transform: "translateY(0)" }, { opacity: 1, transform: `translateY(${dy * 0.35}px)`, offset: 0.3 },
-        { opacity: 0, transform: `translateY(${dy}px)` }], { duration: 520, delay: t + i * 130, easing: "ease-out" });
+      const d = fwd ? 16 : -16, move = (k: number) => (side ? `translateX(${d * k}px)` : `translateY(${d * k}px)`);
+      once(v, [{ opacity: 0, transform: move(0) }, { opacity: 1, transform: move(0.35), offset: 0.3 },
+        { opacity: 0, transform: move(1) }], { duration: 520, delay: t + i * 130, easing: "ease-out" });
     }
   }
 

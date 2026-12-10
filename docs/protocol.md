@@ -99,9 +99,12 @@ dialog open can answer it. It's detached `idle_detach` seconds after the dialog 
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
 - `held`: `null`, or `{session, how: "opened" | "claimed"}`.
 
-**`tabs.open`** `{url, active?: false}` → `{tab, url, title, focus_may_move, loading?, untrusted: true}`. Opens
+**`tabs.open`** `{url, active?: false}` → `{tab, url, title, focus_may_move, loading?, net_error?, untrusted: true}`. Opens
 in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
-as `opened`. Returns once the page has loaded, or after 10 s with `loading: true`.
+as `opened`. Returns once the page has loaded, or after 10 s with `loading: true`. `net_error` (from
+`webNavigation.onErrorOccurred`, e.g. `"net::ERR_CONNECTION_REFUSED"`, `"net::ERR_NAME_NOT_RESOLVED"`): the page
+didn't load and the tab shows Chrome's error page; it is still held, and `page.navigate` can take it elsewhere.
+No HTTP status here: opening doesn't attach the debugger (the next `page.navigate` reports one).
 
 **`tabs.claim`** `{tab}` → `{tab, url, title, untrusted: true}`. The user's tab (any window type, app windows
 included) becomes the session's to work in. It stays the user's: never closed. `held_by_other` if another
@@ -118,19 +121,26 @@ over MCP as `activate`: a tab that doesn't draw (its window hidden) can be scree
 ### Page
 
 **`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` →
-`{url, title, observation, untrusted: true}`. While another extension's frame keeps the debugger out of the
+`{url, title, http_status?, net_error?, observation, untrusted: true}`. `http_status`: the top document's HTTP
+status (`404`, `500`, ...; read from its `PerformanceNavigationTiming.responseStatus` after the load, absent when
+unknown). `net_error`: the load failed (`Page.navigate`'s `errorText` or `webNavigation.onErrorOccurred`, e.g.
+`"net::ERR_CONNECTION_REFUSED"`) and the tab shows Chrome's error page; navigating away from that page works.
+While another extension's frame keeps the debugger out of the
 page (`extension_frame`, nothing sent yet), it navigates through the tabs API instead and returns
-`{url, title, observation: null, debugger: false, loading?}` once the page has loaded (up to 30 s): a reload
+`{url, title, observation: null, debugger: false, loading?, net_error?}` once the page has loaded (up to 30 s): a reload
 or another page usually drops that frame.
 
 **`page.snapshot`** `{tab, interactive?: false, max_chars?: 20000, find?, ref?}` →
-`{url, title, snapshot, revision, refs, truncated, loading?, found?, untrusted: true}`. `refs` maps each ref
+`{url, title, snapshot, revision, refs, truncated, loading?, found?, more?, untrusted: true}`. `refs` maps each ref
 shown to `{role, name}`. Waits up to 10 s for a page that is still loading (its navigation not committed, or
 its document not parsed); `loading: true` if it still was. Becomes the session's baseline for diffs, except:
 - A snapshot never hands out more refs than a tab keeps (5,000): past that it's `truncated`.
 - `find`: only the lines holding this text (any case), each with the row, list item, article, tree item or
-  option around it and the lines above it; `found` counts the matches (at most 200). Looks through the
-  whole page, whatever `max_chars` says (that cuts what's returned).
+  option around it and the lines above it. Only the first 200 matches are shown; `found` counts them all, and
+  `more: true` says some weren't shown (narrow `find`, or read a part with `ref`). Looks through the
+  whole page, whatever `max_chars` says (that cuts what's returned). Text lines are only in full snapshots:
+  with `interactive: true` only names of interactive elements can match (MCP defaults `interactive` to false
+  when `find` or `ref` is given).
 - `ref`: only that element and what's inside it.
 
 Both give `revision: null` and leave the baseline as it was; their refs work like any other.
@@ -143,6 +153,7 @@ Snapshot text, one node per line, indented by depth; names and values are JSON s
 - textbox "Password" [ref=e4]: [password]
 - button "Compose" [ref=e5]
 - link "Next page" [ref=e9] → "/page/2"
+- combobox "Size" [ref=e10]: "Small" [options: "Small", "Medium", "Large", "XL", "XXL", … 8 in all]
 - checkbox "Remember me" [ref=e11] [checked]
 - iframe "https://pay.example" [cross-site, not read]
 - clickable "Open thread" [ref=e15]
@@ -190,7 +201,7 @@ diff would be longer than the snapshot, it's `full` instead. `none` means nothin
 couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
 
 **`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], force?: false, expect?, expect_download?: false}`
-or `{tab, x, y, …}` → `{delivered, hit?, forced?, covered_by?, download?, observation}`. `delivered`: the press
+or `{tab, x, y, …}` → `{delivered, hit?, forced?, covered_by?, download?, invalid?, observation}`. `delivered`: the press
 and release reached the element. `button` `"right"` or `"middle"`; `count: 2` is a double-click.
 `expect_download: true` waits up to 60 s for a download that starts during the click and returns
 `{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
@@ -206,9 +217,14 @@ or it isn't visible: the site lists, the ref's stale check and the guards still 
 `forced: true` and `covered_by` when abu could name what a real click would have hit. It needs a ref and a
 plain left click (`bad_request` with `x`, `y`, another button, `count` or modifiers). `strategy: "script"` does
 the same click without the report (trusted callers; not over MCP).
+`invalid`: the click was on a form's submit button, the page didn't navigate, and the browser held the form
+back because fields fail its checks (`required`, `pattern`, `type=email`, ...; read from `validity`, which fires
+no events): `[{ref?, role, name, message}]` in form order, at most 10. `ref` when the last snapshot gave the field
+one; `message` is the field's `validationMessage` (page text when the page sets its own). `input.press` with
+Enter in an input and `input.type` with `submit: true` report the same.
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
-`{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
+`{check: "ok" | "lines" | "differs" | "unchecked", value?, invalid?, observation}`. Focuses the field with a real click,
 selects what it holds when `replace`, types with `Input.insertText`, then reads the field back: `ok` it holds
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it
@@ -220,15 +236,17 @@ then read back (`differs` with `value` if the page's handlers changed it); a val
 `bad_request` (`applied: "no"`); `replace` and `submit` don't apply. `page.inspect` and `expect.value` read
 these fields' values too.
 
-**`input.press`** `{tab, keys, ref?, expect?}` → `{observation}`. `keys` like `"Enter"`, `"Escape"`,
+**`input.press`** `{tab, keys, ref?, expect?}` → `{invalid?, observation}`. `keys` like `"Enter"`, `"Escape"`,
 `"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
 
-**`input.scroll`** `{tab, ref?, x?, y?, direction: "down" | "up", amount?: 0.9}` → `{moved, hit?, observation}`.
+**`input.scroll`** `{tab, ref?, x?, y?, direction: "down" | "up" | "left" | "right", amount?: 0.9}` → `{moved, hit?, observation}`.
 Mouse-wheel events over the page's centre (or over `ref`'s scrollable box, or at the point `x`, `y`, which
-reports `hit` as for clicks), `amount` viewports.
+reports `hit` as for clicks), `amount` viewports (heights down or up, widths left or right).
 
 **`input.select`** `{tab, ref, values: [..], expect?}` → `{selected: [..], observation}`. Values match an
-option's value or its label; `selected` lists labels; no match is `bad_request` (`applied: "no"`).
+option's value or its label; `selected` lists labels; no match is `bad_request` (`applied: "no"`) with
+`data: {missing, options, more_options?, untrusted: true}`: `options` are the first 30 there are, each a label, or
+`{label, value}` when the value differs. Snapshots show a select's first 5 options on its line.
 
 **`input.hover`** `{tab, ref}` or `{tab, x, y}` → `{hit?, observation}`. A point is checked and reported as for
 clicks.

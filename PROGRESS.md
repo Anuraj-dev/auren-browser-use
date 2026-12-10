@@ -27,6 +27,7 @@ See docs/decisions/. Summary:
 - 0007 public repo (owner's instruction overrides the brief), MIT.
 - 0008 cross-site iframes listed, not read, in Phase 1.
 - 0009 trust boundary is the user's uid.
+- 0010 tabs a page opens are held as claimed, never closed.
 
 ## Open questions (for the owner)
 
@@ -227,6 +228,44 @@ what this machine has, and every step doable by an agent as well as by hand.
   and the guide page only headless.
 Tests: 77 Rust (new: config setter, agents add and remove, TUI screens at 80x24 and 60x20, worst-case data,
 guide page escaping); 47 headless e2e pass (the 2 headed ones not run).
+
+### Hardening for Auren's integration (2026-12-10)
+Asked for after Auren's first integration with abu (branch `hardening`, one commit per item): six changes, each
+tested, and each test run against the code before the fix.
+- **same_form.** The shared form or composer box must hold exactly one text field: two inputs in one `<form>`
+  are refused with a message saying so (before, they passed). Disabled, undrawn (`display: none`, `hidden`,
+  `visibility: hidden`) and non-text inputs don't count, nor does a text field outside the box. While testing the
+  shapes (one input and a button; a rich textbox in a form; two inputs in one form; a textbox in a div with no
+  form; a search box elsewhere on every page) another bug showed: a contenteditable in a `<form>` with the usual
+  extras (a hidden input, a disabled one, a file input) was refused against its own Send button, because its
+  button took the form and the textbox took the largest box around it. Both now take the form. `page.inspect`'s
+  `form` is absent for a form with several text fields.
+- **Enter after `input.type`: real.** `input.type` with `submit` read the field back, fired `change`, and pressed
+  Enter without looking again; a `change` handler turning `:smile:` into an emoji sent the emoji with `check: "ok"`
+  (the new test failed on the old code that way). Enter now goes through a second armed guard holding the field to
+  the text read back, checked when armed and in the page at the key itself; a rewritten field gives
+  `expect_failed`, `applied: "unknown"`. `input.press` with a `ref` was already atomic (the guard runs in the page
+  at the key event; a test with a handler on the modifier's keydown passed before and after). Without a `ref`
+  but with `expect.field` it was not (only the early check, with frame reads before the key); it now arms the
+  field too. Left in the open, written up in architecture.md: a page listener on `window` registered before abu's,
+  keys of a combination already sent, key-up, and what the page does after a guarded key-down.
+- **Page-opened tabs** are held as `claimed` (decision 0010) instead of `opened`: usable, released with
+  `tabs.release`, `tabs.close` says `not_opened`. `held.how` keeps its two values; no new field.
+- **`turn.end {keep_cancel: true}`** detaches as usual and keeps the user's Cancel. The host forwards params, and
+  the CLI's `end-turn` and MCP's `end_turn` have none, so only the extension and the docs changed. A headless
+  browser can't press Cancel, so the state is tested in `extension/test/turn-end.test.mjs` (`npm test`, the real
+  `debugger.ts` against a stand-in chrome API); the e2e test checks the wire. Not exercised: the real bar.
+- **`expect.title`**, exact like `url` (same code, same message style, `data.actual`), checked early and after
+  arming, and watched in the page afterwards: it holds the title the page had when armed rather than the expected
+  string, since a page without a `<title>` shows its address as the tab's title but has `document.title == ""`.
+- **Python client:** `Connection.closed`, read-only, the flag `_closed` was. Docstring notes on `expect` and
+  `keep_cancel`. Noticed, not changed: `Connection.close()` doesn't close the socket (the reader thread's
+  `makefile` keeps it open), so `closed` doesn't turn true after a local `close()`, and the connection still works.
+- Behaviour changes for clients: a form with two text fields no longer passes `same_form` (and has no
+  `inspect.form`); page-opened tabs say `claimed`; `input.type` with `submit` can now fail with `expect_failed`
+  after typing; an `input.press` with `expect.field` and no `ref` is now also guarded in the page at the key
+  event, not only before it.
+Tests: 81 Rust (55 unit, 12 cli, 14 host; the host test now relays `turn.end {keep_cancel}` and one MCP assertion covers `expect.title`), 1 new Node test (`npm test`), 54 e2e (6 new: same_form shapes, Enter after a rewrite, a user's page-opened tab, `expect.title`, `keep_cancel` on the wire, the client's `closed`): 52 headless pass, the 2 headed ones pass with a display (throwaway profiles). Each new test fails on the old code or with its fix reverted.
 
 ## Next step
 

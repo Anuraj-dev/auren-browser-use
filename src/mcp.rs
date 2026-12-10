@@ -73,7 +73,7 @@ fn tools(coordinates: bool) -> Vec<Tool> {
         t("hover", "input.hover", hover_desc, hover, hover_req),
         t("drag", "input.drag", drag_desc, drag, &["tab", "ref"]),
         t("screenshot", "page.screenshot", "Screenshot of the viewport as a PNG image.", json!({"tab": tab(), "labels": b("Draw each ref of the last snapshot on the image")}), &["tab"]),
-        t("dialog", "dialog.answer", "Answer a JavaScript dialog (the id comes from a dialog_open error or event).", json!({"tab": tab(), "dialog": s("Dialog id"), "accept": b("Accept (true) or dismiss"), "text": s("Text for a prompt")}), &["tab", "dialog", "accept"]),
+        t("dialog", "dialog.answer", "Answer a JavaScript dialog (the id comes from a dialog_open error or event).", json!({"tab": tab(), "dialog": s("Dialog id"), "accept": b("Accept (true) or dismiss"), "text": s("Text for a prompt (accepting without it keeps the prompt's default)")}), &["tab", "dialog", "accept"]),
         t("upload", "files.set", "Set files on a file input (ref) or a file chooser (chooser). Paths must be absolute and in the allowed folders.", json!({"tab": tab(), "ref": r(), "chooser": s("Chooser id from a filechooser event"), "paths": {"type": "array", "items": {"type": "string"}}}), &["tab", "paths"]),
         t("downloads", "downloads.list", "List the downloads that started while an agent was working (newest 20).", json!({"since": {"type": "integer", "description": "Unix seconds"}}), &[]),
         t("events", "", "Return and clear pending browser events: dialogs to answer, file choosers, new tabs, downloads.", json!({}), &[]),

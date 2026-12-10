@@ -60,7 +60,8 @@ class Dialogs(unittest.TestCase):
                 r = c.call("input.click", tab=tab, ref=ref(text, "button", "Name"))
                 self.assertTrue(r["delivered"], r)
                 self.assertEqual(r["dialog"]["type"], "prompt")
-                c.call("dialog.answer", tab=tab, dialog=r["dialog"]["id"], accept=False)
+                o = c.call("dialog.answer", tab=tab, dialog=r["dialog"]["id"], accept=True)["observation"]
+                self.assertIn('"Name: Ada"', o["text"])             # OK keeps the prompt's default
 
     def test_turn_end_keeps_an_open_dialog_answerable(self):
         with Browser() as b:

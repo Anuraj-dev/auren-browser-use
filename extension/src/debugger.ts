@@ -300,7 +300,9 @@ export async function answerDialog(tab: number, dialog: string, accept: boolean,
   if (!d || d.id !== dialog) fail("stale_ref", "that dialog isn't open any more");
   if (d!.lost) blocked(tab);
   const params: Record<string, unknown> = { accept: Boolean(accept) };
+  // OK on a prompt sends what its field shows: the default, unless the answer gives text
   if (typeof text === "string") params.promptText = text;
+  else if (accept && d!.type === "prompt") params.promptText = d!.default;
   // Only this record: the page may open its next dialog before the answer's reply arrives.
   // The answer returns once what the dialog held back has run (here or on Page.javascriptDialogClosed, whichever
   // came first): the next action finds the page as it should.

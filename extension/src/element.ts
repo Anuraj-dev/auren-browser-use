@@ -225,10 +225,10 @@ export async function resolve(tab: number, ref: unknown, fs?: Map<string, Frame>
   return { ...r, frame: f! };
 }
 
-/** The name a snapshot shows for a node: its accessible name, or for a nameless clickable its text. */
+/** The name a snapshot shows for a node: its accessible name, or for a nameless clickable (draggable, focusable) its text. */
 export async function shownName(tab: number, r: { backendNodeId: number; shown: string }, node: any): Promise<string> {
   const name = String(node.name?.value ?? "");
-  if (name || r.shown !== "clickable") return name;
+  if (name || !refs.TEXT_NAMED.has(r.shown)) return name;
   const q = await send(tab, "Accessibility.queryAXTree", { backendNodeId: r.backendNodeId, role: "StaticText" }).catch((e) => {
     if (e.code === "dialog_open") throw e;
     return null;

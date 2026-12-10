@@ -146,11 +146,21 @@ Snapshot text, one node per line, indented by depth; names and values are JSON s
 - checkbox "Remember me" [ref=e11] [checked]
 - iframe "https://pay.example" [cross-site, not read]
 - clickable "Open thread" [ref=e15]
+- scrollable [ref=e16]
+  - draggable "Card A" [ref=e17]
+- list "Feed" [ref=e18] [scrollable]
+- focusable "Key logger" [ref=e19]
 - text: "Showing 1–50 of 1,204"
 ```
 
 `clickable` is an element with no role that handles clicks (`cursor: pointer`, `onclick`); a contenteditable
-with no role shows as `textbox`. Same-origin links show their path, others the full URL. Named containers
+with no role shows as `textbox`. Elements that aren't controls but can be scrolled, dragged or focused get a
+ref too, in `interactive` snapshots as well: a scroll container (`overflow` auto or scroll, with more content
+than fits; not the page's own scroller), a `draggable="true"` element, and an element in the tab order
+(`tabindex` 0 or more, with no control inside it). One with no role of its own shows as `scrollable`,
+`draggable` or `focusable` (the last two named by their text, like `clickable`; a scroll container only by
+its accessible name, since its text keeps changing); one with a role keeps it and says `[scrollable]` or
+`[draggable]` after its ref (`- button "Card" [ref=e3] [draggable]`). Same-origin links show their path, others the full URL. Named containers
 (region, group, dialog, table, grid, list, tree, form, article, tabpanel, landmarks, figure) get a ref too
 where they are shown (not in `interactive` snapshots): to drop on, or to scope a snapshot to. Date, time and
 colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) with their value.

@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Rewrite</title>
+<!-- Handlers that change what was typed after abu has read it back, before the Enter. -->
+<form onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + msg.value">
+  <input id=msg aria-label="Message" onchange="this.value = this.value.replace(':smile:', '😄')">
+</form>
+<p id=sent></p>
+<form onsubmit="event.preventDefault(); sent2.textContent = 'Sent: ' + draft.value">
+  <input id=draft aria-label="Draft" onkeydown="if (event.key === 'Shift') this.value = 'rewritten'"
+         onkeyup="if (event.key === 'Enter') released.textContent += 'draft '">
+</form>
+<p id=sent2></p>
+<!-- Sends and clears on the key-down, and hears the key-up. -->
+<input id=chat aria-label="Chat" onkeydown="if (event.key === 'Enter') { event.preventDefault(); sent3.textContent = 'Sent: ' + this.value; this.value = '' }"
+       onkeyup="if (event.key === 'Enter') released.textContent += 'chat '">
+<p id=sent3></p>
+<p id=released></p>
+<p><input id=cap aria-label="Captured"> <input id=late aria-label="Late"></p>
+<script>
+  // Rewrites at the Enter itself: first from a window listener older than abu's, then from the field's own.
+  addEventListener('keydown', e => { if (e.target === cap && e.key === 'Enter') cap.value = 'rewritten'; }, true);
+  late.onkeydown = e => { if (e.key === 'Enter') late.value = 'rewritten'; };
+</script>

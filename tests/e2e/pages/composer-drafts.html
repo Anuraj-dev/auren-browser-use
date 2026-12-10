@@ -1,0 +1,13 @@
+<!doctype html>
+<title>Composer: the field showing isn't always the guarded one</title>
+<form onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + (one.hidden ? b : a).value">
+  <div id=one><textarea id=a aria-label="Draft A">on my way</textarea></div>
+  <div id=two hidden><textarea id=b aria-label="Draft B">other text</textarea></div>
+  <button onmouseover="one.hidden = true; two.hidden = false">Send</button>
+</form>
+<form onsubmit="event.preventDefault(); sent.textContent = 'Posted'">
+  <fieldset disabled><textarea aria-label="Locked draft">kept</textarea></fieldset>
+  <textarea aria-label="Reply">other text</textarea>
+  <button>Post</button>
+</form>
+<p id=sent></p>

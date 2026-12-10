@@ -64,9 +64,11 @@ abu end-turn                             # detach the debugger so the "started d
 ```
 
 Tabs belong to a **session** (`-s`, default `cli`): a session can act only in tabs it opened or claimed
-(`abu claim <tab>`, which also works for tabs in app windows), and it can close only tabs it opened. abu never
-closes a user's tab. Each agent's `abu mcp` gets a session of its own (like `claude-code-3f9a1c07`), so agents
-running side by side never touch each other's tabs; when an agent exits, its tabs stay open and become yours.
+(`abu claim <tab>`, which also works for tabs in app windows), and it can close only tabs it opened itself
+(`abu open`). A tab a page opens (a `target=_blank` link, a popup) is held as claimed: usable, never closed.
+abu never closes a user's tab. Each agent's `abu mcp` gets a session of its own (like `claude-code-3f9a1c07`),
+so agents running side by side never touch each other's tabs; when an agent exits, its tabs stay open and
+become yours.
 
 While an agent works, the page shows its cursor: an arrow that glides to what it clicks, types into, hovers,
 drags or scrolls, a ring on each press, and the session's name beside it. It is drawn for you only: snapshots,
@@ -131,6 +133,7 @@ print(b.call("page.snapshot", tab=tab, interactive=True)["snapshot"])
 
 ```sh
 cargo test -j2                                    # unit, host and CLI tests (fake extension)
+(cd extension && npm test)                        # extension logic a browser can't be driven into (the user's Cancel)
 python3 -m unittest discover -s tests/e2e -v      # end to end in a throwaway Chromium
 ```
 

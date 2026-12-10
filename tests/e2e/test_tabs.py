@@ -1,9 +1,11 @@
 """M2: connection, identity, tabs and ownership, events."""
 
 import queue
+import subprocess
 import unittest
 
-from harness import Browser, abu_client
+from harness import CHROMIUM, Browser, abu_client
+from test_page import ref
 
 
 def wait_event(c, name, timeout=10):
@@ -19,7 +21,9 @@ class Tabs(unittest.TestCase):
     def test_identity_ownership_events(self):
         with Browser(config='block = ["blocked.test"]\n') as b:
             ident = b.c.hello["identity"]
-            self.assertEqual(ident["browser"], "chromium")
+            # CI runs Chrome for Testing under the name `chromium`: abu says which browser it really is
+            version = subprocess.run([CHROMIUM, "--version"], capture_output=True, text=True).stdout
+            self.assertEqual(ident["browser"], "chrome" if "Chrome for Testing" in version else "chromium")
             self.assertEqual(ident["profile_dir"], "Default")
             self.assertFalse(ident["default_data_dir"])
             self.assertEqual(b.c.hello["policy"]["block"], ["blocked.test"])
@@ -59,6 +63,32 @@ class Tabs(unittest.TestCase):
                     self.assertNotIn(e["event"], ("page.loaded", "tab.closed"))
             other.close()
 
+    def test_user_page_opened_tab_is_never_closed(self):
+        # The user's own page opens a tab while a session works in it: the session may work in the new tab too,
+        # but abu never closes a tab the user's page opened. It can only let go of it.
+        with Browser() as b:
+            held = lambda: {t["tab"]: t["held"] for t in b.c.call("tabs.list")["tabs"]}
+            user = next(t for t, h in held().items() if h is None)
+            b.c.call("tabs.claim", tab=user)
+            b.c.call("page.navigate", tab=user, url=b.url("newtab.html"))
+            snap = b.c.call("page.snapshot", tab=user)["snapshot"]
+            b.c.call("input.click", tab=user, ref=ref(snap, "link", "New tab"))
+            e = wait_event(b.c, "tab.opened")["params"]
+            child = e["tab"]
+            self.assertEqual(e["opener"], user)
+            self.assertEqual(held()[child], {"session": "e2e", "how": "claimed"})
+            self.assertIn("Nothing here.", b.c.call("page.snapshot", tab=child)["snapshot"])      # usable
+            with self.assertRaises(abu_client.AbuError) as cm:
+                b.c.call("tabs.close", tab=child)
+            self.assertEqual((cm.exception.code, cm.exception.applied), ("not_opened", "no"))
+            self.assertIn(child, held())                                                           # still there
+            b.c.call("tabs.release", tab=child)
+            self.assertIsNone(held()[child])                                                       # the user's, still open
+
+            # The other way round: a tab abu opens itself stays closable.
+            mine = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]
+            self.assertEqual(held()[mine], {"session": "e2e", "how": "opened"})
+            self.assertEqual(b.c.call("tabs.close", tab=mine), {"closed": True})
 
 
 class TwoAgents(unittest.TestCase):

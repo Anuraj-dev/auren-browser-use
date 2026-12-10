@@ -71,7 +71,7 @@ the re-check part of the action itself, run in the tab's queue right before the 
 | `_same_page(here)` check before the confirmed click | `expect: {url: here_url, name: label}` on the `input.click`. |
 | `web.field_of(target)` → `{label, search}` | `page.inspect` → `{name, search, editable}` |
 | `web.value_of(field)` + `web.same_box(button, field)` before a Send click (`_sent_by`) | `input.click {ref: button, expect: {field: field_ref, value: text, same_form: true, url: here_url, name: label}}`: all checked atomically right before the press. |
-| `_same_chat(here)` (title unchanged) | Re-read the title (`tabs.list`) just before; or add it as an `expect` field in Phase 2 if needed. |
+| `_same_chat(here)` (title unchanged) | `expect: {title: here_title}` on the action: the tab's title is exactly this right before the input, and the input is stopped if the page's title changes under it. |
 | An error after the click (timeout) | `AbuError.applied`: `"no"` → safe to ask again; `"unknown"`/`"yes"` → never retry automatically: tell the user it may have gone. |
 
 ## Safety

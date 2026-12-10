@@ -9,6 +9,13 @@
 
 Protocol: docs/protocol.md. Results that carry page text say `untrusted: True`: wrap that text before a
 model sees it. A request that may have acted is never retried here (see AbuError.applied).
+
+Input methods take `expect={...}`, checked right before the input goes out (else AbuError expect_failed,
+nothing sent): `url` and `title` (both exact), `name`, `field` + `value`, `same_form`. For example
+`b.call("input.click", tab=tab, ref=send, expect={"url": here, "title": chat, "field": box, "value": text, "same_form": True})`.
+
+`b.call("turn.end", keep_cancel=True)` ends the turn but leaves a Cancel the user just pressed on the
+"started debugging" bar in place (the tab keeps refusing with user_cancelled until a turn.end without it).
 """
 
 from __future__ import annotations
@@ -164,6 +171,7 @@ class Connection:
         except (OSError, ValueError):
             pass
         self._closed = True
+        self._file.close()  # with close(), the last hold on the socket
         with self._lock:
             waiting, self._waiting = self._waiting, {}
         for q in waiting.values():
@@ -208,15 +216,23 @@ class Connection:
             raise AbuError(e.get("code", "internal"), e.get("message", ""), e.get("applied"), e.get("data"))
         return msg["result"]
 
+    @property
+    def closed(self) -> bool:
+        """True once the connection is over (close(), or the host hung up): calls raise NotConnected."""
+        return self._closed
+
     def next_event(self, timeout: float | None = None) -> dict | None:
         """The next pushed event (None when the connection closed); raises queue.Empty on timeout."""
         return self.events.get(timeout=timeout)
 
     def close(self) -> None:
+        """Hangs up; safe to call twice."""
+        self._closed = True
         try:
-            self._sock.close()
+            self._sock.shutdown(socket.SHUT_RDWR)  # the reader's makefile holds the socket open: this ends its read
         except OSError:
             pass
+        self._sock.close()
 
     def __enter__(self):
         return self

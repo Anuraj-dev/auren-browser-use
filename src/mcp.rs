@@ -50,7 +50,7 @@ fn tools_with(coordinates: bool, no_group: bool) -> Vec<Tool> {
     let r = || json!({"type": "string", "description": "Element ref from the last snapshot, e.g. e5"});
     let s = |d: &str| json!({"type": "string", "description": d});
     let b = |d: &str| json!({"type": "boolean", "description": d});
-    let expect = || json!({"type": "object", "description": "Guard checked right before the input is sent; the action is refused if it doesn't hold", "properties": {"url": {"type": "string"}, "name": {"type": "string", "description": "The element's accessible name"}, "field": {"type": "string", "description": "Ref of a field that must hold `value`"}, "value": {"type": "string"}, "same_form": {"type": "boolean", "description": "The element and `field` belong to one form"}}});
+    let expect = || json!({"type": "object", "description": "Guard checked right before the input is sent; the action is refused if it doesn't hold", "properties": {"url": {"type": "string"}, "title": {"type": "string", "description": "The tab's title"}, "name": {"type": "string", "description": "The element's accessible name"}, "field": {"type": "string", "description": "Ref of a field that must hold `value`"}, "value": {"type": "string"}, "same_form": {"type": "boolean", "description": "The element and `field` belong to one form"}}});
     let t = |name, method, desc, props: Value, required| Tool { name, method, desc, props, required };
     let num = |d: &str| json!({"type": "number", "description": d});
     let mut click = json!({"tab": tab(), "ref": r(), "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left; right opens context menus)"}, "count": {"type": "integer", "description": "Clicks in a row: 2 is a double-click (default 1)"}, "force": b("Click the ref by script even though something covers it or it isn't visible. Only after a normal click failed with not_hit; left single click only, never with x, y"), "expect_download": b("Wait up to 60 s for a download this click starts"), "expect": expect()});
@@ -535,6 +535,7 @@ mod tests {
         assert!(call("click", json!({"tab": 1, "ref": "e1", "x": 3}), &mut p).contains("unknown argument `x`"));
         assert!(call("click", json!({"tab": 1, "ref": "e1", "expect": {"bogus": 1}}), &mut p).contains("unknown argument `expect.bogus`"));
         assert!(call("click", json!({"tab": 1, "ref": "e1", "expect": {"same_form": "yes"}}), &mut p).contains("`expect.same_form`"));
+        assert!(call("click", json!({"tab": 1, "ref": "e1", "expect": {"title": 5}}), &mut p).contains("`expect.title` must be a string"));
         assert!(call("scroll", json!({"tab": 1, "direction": "sideways"}), &mut p).contains("one of"));
         assert!(call("select", json!({"tab": 1, "ref": "e1", "values": [1]}), &mut p).contains("`values[0]`"));
         assert!(call("nope", json!({}), &mut p).contains("unknown tool"));

@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Composer: a rich textbox in a form</title>
+<form role=search onsubmit="event.preventDefault()"><input type=search aria-label="Search chats"></form>
+<div class=composer>
+  <form onsubmit="event.preventDefault(); sent.textContent = 'Sent: ' + msg.textContent">
+    <input type=hidden name=csrf value=x>
+    <input aria-label="Draft title" disabled>
+    <input aria-label="Scratch" style="display: none">
+    <label><input type=checkbox> Silent</label>
+    <input type=file aria-label="Attach file">
+    <div inert><input aria-label="Search emoji"></div>
+    <div id=msg contenteditable role=textbox aria-label="Message"></div>
+    <div role=button tabindex=0 aria-label="Emoji" onclick="document.title = 'emoji'">:)</div>
+    <button>Send</button>
+  </form>
+</div>
+<p id=sent></p>

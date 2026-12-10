@@ -51,7 +51,10 @@ const handlers: Record<string, Handler> = {
     attached: debug.attachedTabs(),
     sessions: tabs.allHolds(),
   }),
-  "turn.end": (_p, s) => debug.turnEnd(s),
+  "turn.end": async (p, s) => {
+    if (p.keep_cancel !== undefined && typeof p.keep_cancel !== "boolean") fail("bad_request", "keep_cancel must be true or false");
+    return debug.turnEnd(s, p.keep_cancel === true);
+  },
   // From the host only, once an agent's MCP server has gone. Its requests still running finish first (a claim
   // or open among them would otherwise hold a tab after the cleanup), then its turn ends and every hold goes.
   "session.end": async (_p, s) => {

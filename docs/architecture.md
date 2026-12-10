@@ -120,20 +120,21 @@ removes them on exit only if they are still its own (same inode, same instance i
   Limit: if the host itself dies inside the grace, nobody sends `session.end`; those holds stay until the
   browser restarts (the tabs remain open and usable).
 - A tab opened by a page in a tab the session holds (a `target=_blank` link, `window.open`) is held as
-  `opened` by the same session, and a `tab.opened` event says so.
+  `claimed` by the same session, and a `tab.opened` event says so: the session can work in it, but a page
+  made it (maybe the user's own), not `tabs.open`, so it is never closed (decision 0010).
 - Tab groups: every tab a session opens or claims goes into a Chrome tab group in its window, titled by the
-  `group` argument or by default the session name without its suffix. A claimed tab moves even out of a
-  group the user made. `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId` (one flat key, so no title can collide
-  with an object's built-in keys). Without a recorded group, or if it is gone (the user ungrouped or closed it),
-  the tab joins a group already in the window with exactly that title (an earlier run's, another agent's, the
-  user's), so a new run of an agent doesn't make a second "claude-code" group; only if there's none is a new
-  one made. Tabs never move across windows, so one title can
-  have a group per window. A new group gets a random colour from Chrome's nine, preferring one no other group
-  in the window uses. Group creation is serialised so parallel opens share one group. Grouping retries while
-  Chrome refuses edits (a tab being dragged) for about a second, then gives up with `group: null`; it never
-  fails the open or claim, and windows other than normal ones aren't grouped. abu never ungroups and never
-  closes a group: when a session ends, its tabs stay open in their groups (only the record is dropped).
-  Adopted tabs (below) join the opener's group.
+  `group` argument or by default the session name without its suffix (`--no-group` / `group: false` opts out).
+  A claimed tab moves even out of a group the user made. `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId`
+  (one flat key, so no title can collide with an object's built-in keys). Without a recorded group, or if it is
+  gone (the user ungrouped or closed it), the tab joins a group already in the window with exactly that title (an
+  earlier run's, another agent's, the user's), so a new run of an agent doesn't make a second "claude-code" group;
+  only if there's none is a new one made. Tabs never move across windows, so one title can have a group per
+  window. A new group gets a random colour from Chrome's nine, preferring one no other group in the window uses.
+  Group creation is serialised so parallel opens share one group. Grouping retries while Chrome refuses edits (a
+  tab being dragged) for about a second, then gives up with `group: null`; it never fails the open or claim,
+  and windows other than normal ones aren't grouped. abu never ungroups and never closes a group: when a session
+  ends, its tabs stay open in their groups (only the record is dropped). Adopted tabs (below) join the opener's
+  group.
 - `tabs.open` reuses before it opens: a tab already showing the URL that the session holds is returned, one
   nobody holds is claimed, one another session holds is skipped (`new_tab: true` always opens). Tabs a session
   released or the user took back from it are kept in a `returned` record (`tab → sessions`, cleared by an
@@ -177,13 +178,34 @@ Auren confirms risky actions with the user and must act on exactly what was conf
 takes an optional `expect`, checked inside the tab's queue right before the input is sent:
 
 - `url`: the tab's URL is still this;
+- `title`: the tab's title is still this (compared exactly like the URL; the page's own title is watched too);
 - `name`: the target's accessible name is still this;
 - `field` + `value`: that field still holds exactly this text;
-- `same_form`: the target and `field` belong together: the same form, or with no form, no other text field
-  in the smallest box around both (Auren's `same_box`).
+- `same_form`: the target and `field` belong together (Auren's `same_box`): the same form, or with no form the
+  same composer box (the largest box around the field with no other text field), and that form or box holds
+  exactly one text field, which is `field` itself. A form with two text fields can't say which one its button
+  sends, so it is refused. Non-text inputs (checkboxes, files, buttons), disabled or `inert` fields and fields
+  that aren't drawn (`display: none`, `hidden`, `visibility: hidden`) don't count, nor does a text field outside
+  that box, like a search box elsewhere on the page. A field hidden by being moved off screen or made
+  transparent still counts.
 
 Any mismatch fails with `expect_failed` and nothing is sent. `page.inspect` reads the same facts without
 acting (Auren's `label_of`, `field_of`, `value_of`).
+
+The guards are read twice: in the extension when the request reaches the front of the tab's queue, then in the
+page, where a listener on `window` (capture phase) checks them again at every trusted mouse or key event of
+the input, before any later page handler sees it, and stops the event if one no longer holds. So no page code
+runs between the last check and the event it guards: a page that rewrites the text on a timer or in a
+`change` handler can't slip in between. `input.type` with `submit` arms the same listener for its Enter,
+holding the field to the text it read back. What remains:
+
+- A page listener on `window` in the capture phase, registered before abu's, runs first. What it changes at
+  once, abu's check sees and stops the event; but it has had the event itself, and can keep it from abu.
+- A key combination is several events (modifiers first). Each is checked; a handler on one that changes the
+  field stops the keys after it, but the ones already sent are sent.
+- A key-up isn't judged (a send has cleared the box by then); it is stopped only when its key-down was. What
+  the page does after a key-down that passed (a form's submit, an async handler) isn't guarded.
+- A navigation in the milliseconds between the last check and the first event: see HANDOFF.md, Known limits.
 
 ## Input
 
@@ -280,8 +302,9 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
   idle, timeout). A frame that stays is `extension_frame`.
   abu never removes another extension's frame.
 - **User wins.** If the user cancels the debugger (the bar's Cancel), the tab refuses page work with
-  `user_cancelled` until the session's next `turn.end`. If DevTools or another extension holds the tab, it's
-  `debugger_busy`; abu never fights for it.
+  `user_cancelled` until the session's next `turn.end` (unless that one says `keep_cancel`, for a client whose
+  end-of-turn reset might otherwise wipe a Cancel that arrived a moment before it). If DevTools or another
+  extension holds the tab, it's `debugger_busy`; abu never fights for it.
 - Never closes a tab it didn't open; never kills a browser.
 
 ## Limits

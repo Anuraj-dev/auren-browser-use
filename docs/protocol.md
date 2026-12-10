@@ -53,7 +53,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `no_tab` | the tab doesn't exist (closed) |
 | `not_held` | the tab isn't held (opened or claimed) by this session |
 | `held_by_other` | another session holds the tab |
-| `not_opened` | `tabs.close` on a tab this session didn't open (claimed tabs are released, never closed) |
+| `not_opened` | `tabs.close` on a tab `tabs.open` didn't make for this session (claimed tabs, and tabs a page opened, are released, never closed) |
 | `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
 | `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
 | `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document (an action without `expect` first follows a re-render: see `retargeted` under Actions) |
@@ -62,7 +62,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
 | `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer`. `error.data` is `{dialog: {id, type, message, default}, answerable, untrusted: true}`; `answerable: false` when abu lost the debugger attachment that saw the dialog open (Chrome lets no other answer it): the user has to answer it in the browser |
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
-| `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` |
+| `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` (one without `keep_cancel`) |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
 | `extension_frame` | another extension has a frame in the page, and Chrome doesn't let abu debug a page while it does (abu retries for ~3 s first; `error.data.detail` has Chrome's words). Password managers show one while a form field has focus; `page.navigate` still works |
 | `timeout` | the action didn't finish in time |
@@ -84,8 +84,8 @@ Every page and input method takes `tab` (a Chrome tab id) and needs the tab held
 **`status`** → `{identity, extension, file_access, attached: [tab], sessions: {name: [{tab, how}]}}`.
 `file_access`: whether "Allow access to file URLs" is on (uploads need it).
 
-**`turn.end`** → `{detached: [tab]}`. A barrier: waits for the session's queued and running actions on its
-tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
+**`turn.end`** `{keep_cancel?: false}` → `{detached: [tab]}`. A barrier: waits for the session's queued and
+running actions on its tabs to finish, then detaches the debugger from every tab the session attached in this turn (released tabs
 included, unless another session holds the tab now: its attachment is that session's), resets focus
 emulation and interception, and clears `user_cancelled`. Detaching goes through each tab's queue, so it never
 cuts into another session's action. Requests sent after it start
@@ -93,11 +93,17 @@ the next turn. Also happens by itself after `idle_detach` seconds without page w
 an open JavaScript dialog stays attached through both (it's not in `detached`): only the attachment that saw a
 dialog open can answer it. It's detached `idle_detach` seconds after the dialog closes.
 
+`keep_cancel: true` does everything except clear `user_cancelled`: for a reset at the end of a turn that must
+not wipe a Cancel the user pressed a moment before it, when the client hasn't yet handled the
+`debugger.detached` event. The Cancel then stays until a `turn.end` without `keep_cancel`. A value that isn't
+`true` or `false` is `bad_request`.
+
 ### Tabs
 
 **`tabs.list`** → `{tabs: [{tab, window, window_type, active, url, title, held}], untrusted: true}`
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
-- `held`: `null`, or `{session, how: "opened" | "claimed"}`.
+- `held`: `null`, or `{session, how: "opened" | "claimed"}`. `opened`: made by `tabs.open`. `claimed`: taken
+  with `tabs.claim`, or opened by a page in a tab the session holds (`tab.opened`).
 
 **`tabs.open`** `{url, active?: false, group?, new_tab?: false}` → `{tab, url, title, group, focus_may_move, reused?,
 loading?, net_error?, untrusted: true}`. First looks for a tab already showing the URL (ignoring the `#fragment`
@@ -127,7 +133,8 @@ stays where it is unless `group` names another group, which it then moves to.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
-**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`. Checks the tab is really gone; a page
+**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the
+tab is really gone; a page
 that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 
 **`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
@@ -193,7 +200,8 @@ colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) w
 
 **`page.inspect`** `{tab, ref}` → `{role, name, editable, search, value?, form?, untrusted: true}`.
 `search`: a search box (Enter only searches). `value` is absent for password fields. `form`: an opaque id of the
-element's form or composer box, equal for elements that belong together (the `same_form` rule).
+element's form or composer box, equal for elements that belong together (the `same_form` rule); absent when
+the element has none, including when its form holds more than one text field.
 
 **`page.screenshot`** `{tab, labels?: false, format?: "png" | "jpeg", quality?}` →
 `{data (base64), mime, width, height, revision?, labeled?, note?}`. `labels` draws each ref of the session's
@@ -215,11 +223,32 @@ over MCP.
 Every input method takes an optional `expect` (all parts optional, checked right before the input is sent):
 
 ```json
-{"url": "https://…", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
+{"url": "https://…", "title": "Ann", "name": "Send", "field": "e3", "value": "see you at 6", "same_form": true}
 ```
 
-and returns `{…, dialog?, observation, untrusted: true}`. `dialog` is `{id, type, message, default}` when the
-action left a JavaScript dialog open (it opened one): answer it with `dialog.answer`. An observation is
+- `url`: the tab's URL is exactly this.
+- `title`: the tab's title is exactly this, compared the way `url` is (case and spaces count): the string
+  `tabs.list` and the results' `title` show. A mismatch is `expect_failed` with `error.data` `{guard: "title",
+  actual}` (`actual` is the page's title, untrusted). A page without a `<title>` shows its address as the title.
+  The page's own title is watched as well: if it changes after the check and before the input (a chat app
+  switching to another conversation), the input is stopped (`guard: "changed"`).
+- `name`: the target's accessible name is exactly this (needs a `ref`).
+- `field` + `value`: the field `field` (a ref in the target's frame) holds exactly this text (a rich textbox is
+  compared with whitespace and quotes folded). `value` needs `field`.
+- `same_form`: needs a `ref` and `field`. The target and the field share a form or composer box that holds
+  exactly one text field, and `field` is that one. A form with two text fields is refused (`expect_failed`,
+  `error.data.guard` `same_form`, a message saying so): its button doesn't tell which field it sends. A composer
+  box is the largest box around the field with no other text field. Non-text inputs (checkbox, file, button,
+  hidden type, ...), disabled or `inert` fields and fields that aren't drawn (`display: none`, `hidden`,
+  `visibility: hidden`) don't count, nor does a text field outside the box (a search box elsewhere on the page).
+
+A part that doesn't hold fails with `expect_failed`, nothing is sent, and `error.data.guard` names it. The
+parts are checked again inside the page on every input event the target receives: a change after the check
+stops the input (`guard: "changed"`, `applied: "unknown"`).
+
+Every input method returns `{…, dialog?, observation, untrusted: true}`. `dialog` is `{id, type, message,
+default}` when the action left a JavaScript dialog open (it opened one): answer it with `dialog.answer`. An
+observation is
 `{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
 against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
@@ -265,7 +294,17 @@ selects what it holds when `replace`, types with `Input.insertText`, then reads 
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it
 holds something else (`value` says what, except for passwords); `unchecked` it couldn't be read. `submit: true`
-presses Enter once in that field, only if `check` is `ok`. Date, time, month, week, colour and range inputs
+presses Enter once in that field, only if `check` is `ok` and the field still holds what was read back: the
+read-back fires a `change` event, and the page's handlers (or a debounced one) may rewrite the text, say
+`:smile:` into an emoji. The field is read again right before the Enter and in the page at the key itself;
+if it holds something else, no Enter is sent and the request fails with `expect_failed` (`applied: "unknown"`:
+the text went in).
+
+When a `submit` fails and abu knows the Enter never reached the page (it was refused before the key, or its
+key-down was stopped in the page), `error.data.enter` is `"not_pressed"`, whatever the error code. Without that
+key, don't assume either way.
+
+Date, time, month, week, colour and range inputs
 take their value instead, in the field's own format (`2024-12-31`, `13:45`, `2024-12-31T13:45`, `2024-12`,
 `2024-W52`, `#12ab34`, a number): it's set with the native setter and the page gets `input` and `change`,
 then read back (`differs` with `value` if the page's handlers changed it); a value the field doesn't take is
@@ -273,7 +312,10 @@ then read back (`differs` with `value` if the page's handlers changed it); a val
 these fields' values too.
 
 **`input.press`** `{tab, keys, ref?, expect?}` → `{invalid?, observation}`. `keys` like `"Enter"`, `"Escape"`,
-`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field (`not_focused`).
+`"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field
+(`not_focused`). An `expect.field` and `expect.value` are checked right before the keys and again in the page
+at the key event itself, with or without `ref`: a field that no longer holds the text stops the key
+(`expect_failed`).
 
 **`input.scroll`** `{tab, ref?, x?, y?, direction: "down" | "up" | "left" | "right", amount?: 0.9}` → `{moved, hit?, observation}`.
 Mouse-wheel events over the page's centre (or over `ref`'s scrollable box, or at the point `x`, `y`, which
@@ -319,7 +361,7 @@ warning or a save dialog waiting for the user); `input.click`'s `download` gets 
 |---|---|
 | `page.navigated` | `{tab, url, same_document}`: the top frame committed (`same_document` for history API changes) |
 | `page.loaded` | `{tab, url, title}`: the top frame finished loading |
-| `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `opened` |
+| `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `claimed`: usable, never closed ([decision 0010](decisions/0010-page-opened-tabs-are-claimed.md)) |
 | `tab.closed` | `{tab}` |
 | `tab.released` | `{tab, by: "user"}`: the user took the tab back from the extension's popup; the session no longer holds it |
 | `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |

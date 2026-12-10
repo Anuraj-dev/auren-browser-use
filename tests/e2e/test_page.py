@@ -152,13 +152,19 @@ class Page(unittest.TestCase):
         self.assertFalse(listed[tab]["active"])                              # all of this in a background tab
 
     def test_page_opened_tabs_are_held(self):
+        # What a page opens is the session's to work in (an agent clicks a link, the popup is the next page it
+        # reads) but not abu's to close, even when the page is in a tab abu opened: held as claimed.
         tab, s = self.open("newtab.html")
         for name in ("New tab", "Without opener"):                # noopener: Chrome doesn't name the opener tab
             self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "link", name))
-            new = self.event("tab.opened", tab=None, opener=tab)
-            self.addCleanup(self.close_if_ours, new["tab"])
+            new = self.event("tab.opened", tab=None, opener=tab)["tab"]
             listed = {t["tab"]: t for t in self.c.call("tabs.list")["tabs"]}
-            self.assertEqual(listed[new["tab"]]["held"], {"session": "e2e", "how": "opened"}, name)
+            self.assertEqual(listed[new]["held"], {"session": "e2e", "how": "claimed"}, name)
+            self.assertIn("Nothing here.", self.c.call("page.snapshot", tab=new)["snapshot"])       # usable
+            e = self.fails("not_opened", "tabs.close", tab=new)
+            self.assertEqual(e.applied, "no")
+            self.eval(new, "setTimeout(() => window.close(), 50); 1")                                 # the page closes its own tab
+            self.event("tab.closed", new)
 
     def test_download_and_trusted_clicks(self):
         tab, s = self.open("click.html")
@@ -219,6 +225,55 @@ class Page(unittest.TestCase):
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
         self.assertIn('"Sent: ping"', r["observation"]["text"])
 
+    def test_enter_after_type_refuses_text_the_page_rewrote(self):
+        tab, s = self.open("rewrite.html")
+        text = s["snapshot"]
+        msg, draft = ref(text, "textbox", "Message"), ref(text, "textbox", "Draft")
+
+        # The page turns ":smile:" into an emoji on `change`, which abu fires after reading the text back and
+        # before the Enter: what the box holds then isn't what was read back, so no Enter.
+        e = self.fails("expect_failed", "input.type", tab=tab, ref=msg, text=":smile: hi", submit=True)
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "value"))        # the text went in, the Enter didn't
+        self.assertIn("rewrote", e.message)
+        self.assertEqual(e.data.get("enter"), "not_pressed")
+        self.assertEqual(self.eval(tab, "sent.textContent + '|' + msg.value"), "|😄 hi")
+        # Text the page leaves alone still goes: same page, same flow.
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=msg, text="all good", submit=True)["check"], "ok")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: all good")
+
+        # Enter as a separate press: the field is read again right before it, with or without the ref.
+        self.eval(tab, "sent.textContent = ''")
+        self.assertEqual(self.c.call("input.type", tab=tab, ref=msg, text=":smile: bye")["check"], "ok")
+        for keys in ({"ref": msg}, {}):
+            e = self.fails("expect_failed", "input.press", tab=tab, keys="Enter", expect={"field": msg, "value": ":smile: bye"}, **keys)
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "value"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
+        # A handler that rewrites between the check and the key itself (here on the modifier's keydown, which
+        # comes first in Shift+Enter): the Enter is stopped in the page when its field no longer holds the text.
+        for keys in ({"ref": draft}, {}):
+            with self.subTest(keys=keys):
+                self.assertEqual(self.c.call("input.type", tab=tab, ref=draft, text="typed")["check"], "ok")
+                e = self.fails("expect_failed", "input.press", tab=tab, keys="Shift+Enter", expect={"field": draft, "value": "typed"}, **keys)
+                self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+                self.assertEqual(self.eval(tab, "sent2.textContent + '|' + draft.value"), "|rewritten")
+                self.assertEqual(self.eval(tab, "released.textContent"), "")   # nor the release of the stopped key
+
+        # A composer that sends and clears on the key-down: the release reaches it, and nothing counts as changed.
+        chat = ref(text, "textbox", "Chat")
+        self.c.call("input.type", tab=tab, ref=chat, text="hello")
+        self.c.call("input.press", tab=tab, ref=chat, keys="Enter", expect={"field": chat, "value": "hello"})
+        self.assertEqual(self.eval(tab, "sent3.textContent + '|' + chat.value + '|' + released.textContent"), "Sent: hello||chat ")
+
+        # With submit, `enter` says when the Enter never reached the page. Stopped at the key-down: it says so.
+        with self.subTest("key-down stopped"):
+            e = self.fails("expect_failed", "input.type", tab=tab, ref=ref(text, "textbox", "Captured"), text="typed", submit=True)
+            self.assertEqual((e.applied, e.data["guard"], e.data.get("enter")), ("unknown", "changed", "not_pressed"))
+        # The page got the key-down and changed the field in it: only what followed was stopped, so it doesn't.
+        e = self.fails("expect_failed", "input.type", tab=tab, ref=ref(text, "textbox", "Late"), text="typed", submit=True)
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        self.assertNotIn("enter", e.data)
+
     # --- keys, wheel, selects ---
 
     def test_press_scroll_select(self):
@@ -278,9 +333,84 @@ class Page(unittest.TestCase):
         self.assertEqual(e.data["guard"], "same_form")
 
         self.c.call("input.click", tab=tab, ref=post, expect={"field": chat, "same_form": True, "name": "Post"})
-        ok = {"url": self.b.url("form.html"), "name": "Send", "field": msg, "value": "see you at 6", "same_form": True}
-        self.c.call("input.click", tab=tab, ref=send, expect=ok)
+        ok = {"url": self.b.url("form.html"), "name": "Send", "field": msg, "value": "see you at 6"}
+        self.c.call("input.click", tab=tab, ref=send, expect=ok)      # (same_form isn't in it: Send's form has two text fields)
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: see you at 6")
+
+    def test_expect_title(self):
+        tab, s = self.open("titles.html")
+        send = ref(s["snapshot"], "button", "Send")
+        for title in ("Chat with Bob", "chat with ann", ""):                      # exact: other chat, other case
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=send, expect={"title": title})
+            self.assertEqual((e.applied, e.data["guard"], e.data["actual"]), ("no", "title", "Chat with Ann"))
+            self.assertEqual(e.message, "the tab's title isn't the expected one")
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        self.assertTrue(self.c.call("input.click", tab=tab, ref=send, expect={"title": "Chat with Ann", "name": "Send"})["delivered"])
+        self.assertEqual(self.eval(tab, "sent.textContent"), "sent to Chat with Ann")
+        self.fails("expect_failed", "input.press", tab=tab, keys="Escape", expect={"title": "Chat with Bob"})
+
+        # The title changes as the pointer arrives, after every check and right before the press: it is stopped.
+        tab, s = self.open("titles.html")
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(s["snapshot"], "button", "Switch"), expect={"title": "Chat with Ann"})
+        self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
+    def test_same_form_composers(self):
+        # same_form ties a button to the one message box it sends: they share a form or composer box that holds
+        # exactly one text field. Hidden, disabled and non-text inputs don't count, nor does a search box elsewhere.
+        sent = ("sent.textContent", "Sent: on my way")
+        shapes = [
+            # page, the message box, and the buttons that act on it with what each leaves on the page
+            ("composer-plain.html", "Message", {"Send": sent}),
+            ("composer-form.html", "Message", {"Send": sent, "Emoji": ("document.title", "emoji")}),  # inputs that don't count around it
+            ("composer-div.html", "Type a message", {"Send": sent, "Attach": ("document.title", "attach")}),  # no form at all
+        ]
+        for page, box, buttons in shapes:
+            for name, (probe, want) in buttons.items():
+                with self.subTest(page=page, button=name):
+                    tab, s = self.open(page)
+                    text = s["snapshot"]
+                    field = ref(text, "textbox", box)
+                    self.assertEqual(self.c.call("input.type", tab=tab, ref=field, text="on my way")["check"], "ok")
+                    r = self.c.call("input.click", tab=tab, ref=ref(text, "button", name),
+                                    expect={"field": field, "value": "on my way", "same_form": True})
+                    self.assertTrue(r["delivered"])
+                    self.assertEqual(self.eval(tab, probe), want)
+
+        # Two text fields in one form: which one does Send send? Refused, and the message says why.
+        tab, s = self.open("composer-two.html")
+        text = s["snapshot"]
+        for name in ("Message", "To"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                           expect={"field": ref(text, "textbox", name), "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "same_form"))
+            self.assertIn("2 text fields", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+        self.assertNotIn("form", self.c.call("page.inspect", tab=tab, ref=ref(text, "button", "Send")))
+
+        # A box of another composer is another box (the search box on this page is not Send's).
+        tab, s = self.open("composer-div.html")
+        text = s["snapshot"]
+        e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                       expect={"field": ref(text, "textbox", "Search or start a new chat"), "same_form": True})
+        self.assertEqual(e.data["guard"], "same_form")
+        self.assertNotIn("text fields", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
+
+    def test_same_form_is_about_the_guarded_field(self):
+        # One showing text field in the form isn't enough: it has to be the guarded one.
+        tab, s = self.open("composer-drafts.html")
+        text = s["snapshot"]
+        with self.subTest("swapped as the pointer arrives, after every check"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Send"),
+                           expect={"field": ref(text, "textbox", "Draft A"), "value": "on my way", "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("unknown", "changed"))
+        with self.subTest("disabled by its fieldset, beside a live field"):
+            e = self.fails("expect_failed", "input.click", tab=tab, ref=ref(text, "button", "Post"),
+                           expect={"field": ref(text, "textbox", "Locked draft"), "same_form": True})
+            self.assertEqual((e.applied, e.data["guard"]), ("no", "same_form"))
+            self.assertIn("isn't the one text field", e.message)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "")
 
     def test_inspect(self):
         tab, s = self.open("form.html")
@@ -291,11 +421,10 @@ class Page(unittest.TestCase):
         msg, to, send = ins("textbox", "Message"), ins("textbox", "To"), ins("button", "Send")
         self.assertFalse(msg["search"])
         self.assertEqual(msg["value"], "")
-        self.assertEqual(msg["form"], send["form"])
-        self.assertEqual(to["form"], send["form"])
-        self.assertNotEqual(search["form"], send["form"])
+        for who in (msg, to, send):
+            self.assertNotIn("form", who)                              # a form with two text fields isn't one message box
         self.assertEqual(ins("textbox", "Chat message")["form"], ins("button", "Post")["form"])
-        self.assertNotEqual(ins("textbox", "Chat message")["form"], send["form"])
+        self.assertNotEqual(ins("textbox", "Chat message")["form"], search["form"])
         self.assertNotIn("form", ins("button", "Go"))                  # two text fields around it: no composer
         self.assertTrue(ins("textbox", "Chat message")["editable"])
         self.assertFalse(send["editable"])
@@ -459,7 +588,7 @@ class BlockedDocuments(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "the popup never opened")
             time.sleep(0.1)
         pop = pops[0]
-        self.c.call("tabs.claim", tab=pop)                  # held already as opened by the opener's session; claiming is a no-op
+        self.c.call("tabs.claim", tab=pop)                  # held already (claimed) by the opener's session; claiming is a no-op
         for method, params in [("page.snapshot", {}), ("page.eval", {"expression": "document.body.innerText"}),
                                ("page.screenshot", {}), ("input.press", {"keys": "a"})]:
             e = self.fails("blocked_site", method, tab=pop, **params)

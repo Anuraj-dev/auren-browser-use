@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Type-check and bundle the Chromium extension.
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+
+  # build.rs refuses to compile until extension/dist exists, so this job builds the extension first
+  # (a few seconds) instead of passing an artifact between jobs.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci && node build.mjs
+        working-directory: extension
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  # The Python end-to-end suite drives a real Chromium with the extension loaded and the real `abu host`.
+  # Headless tests only: test_headed.py and test_system.Profiles open windows and need a display.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci && node build.mjs
+        working-directory: extension
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+
+      # The harness takes the first `chromium` or `chromium-browser` on PATH and loads the extension with
+      # --load-extension. Branded Google Chrome dropped that flag, so install Chrome for Testing, which
+      # keeps it, and expose it as `chromium`.
+      - name: Install Chrome for Testing
+        run: |
+          mkdir -p "$RUNNER_TEMP/browsers" "$RUNNER_TEMP/bin"
+          npx --yes @puppeteer/browsers@3 install chrome@stable --path "$RUNNER_TEMP/browsers" \
+            | tee "$RUNNER_TEMP/install.log"
+          chrome="$(sed -n 's/^chrome@[^ ]* //p' "$RUNNER_TEMP/install.log" | tail -n 1)"
+          test -x "$chrome"
+          ln -s "$chrome" "$RUNNER_TEMP/bin/chromium"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # Ubuntu 24.04 blocks the user namespaces Chromium's sandbox needs.
+      - name: Allow Chromium's sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run the headless e2e tests
+        working-directory: tests/e2e
+        run: >
+          python3 -m unittest -v
+          test_bench test_page test_tabs test_client
+          test_system.Safety test_system.Debugger test_system.Focus test_system.Cli test_system.Mcp

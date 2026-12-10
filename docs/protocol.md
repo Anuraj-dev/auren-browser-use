@@ -197,7 +197,11 @@ action left a JavaScript dialog open (it opened one): answer it with `dialog.ans
 `{kind: "diff" | "full" | "none", base, revision, text, settled}`: `base` is the baseline revision the diff is
 against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
-couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
+couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then. The observation is
+taken once the page settled: any navigation the action started has loaded, then the DOM was quiet for 150 ms;
+if fetch/XHR requests the page started during the action are still out then, abu waits for them (1.5 s at most
+in all) and for quiet again, so a click that loads something shows what it loaded. `settled: false`: the page
+didn't get quiet in time (the observation is what it showed then).
 
 A ref whose element is gone (a re-render replaced it with a new node) is `stale_ref`, except in an action
 without `expect`: that one acts on the one element of the same document that now has the ref's role and

@@ -144,8 +144,9 @@ removes them on exit only if they are still its own (same inode, same instance i
   baseline, or a full snapshot when there's no baseline, the options differ or the document changed. Durable
   refs keep unchanged lines identical, so diffs stay small.
 - **Settling** (before an observation): wait up to 150 ms for a navigation to start; if one did, wait for its
-  load up to 10 s; then wait for 150 ms without DOM mutations, at most 2 s. A dialog opening ends the wait.
-  The result says `settled: true | false`.
+  load up to 10 s; then wait for 150 ms without DOM mutations, at most 2 s. Fetch/XHR requests started since
+  the action began (Network is enabled only meanwhile) are waited for, 1.5 s at most, then quiet again. A dialog
+  opening ends the wait. The result says `settled: true | false`.
 - **Read-back checks**: `type` re-reads the field and compares (it never echoes a password field's value);
   `click` reports whether the press reached the element: a hit test at the point before pressing, then a
   watch on the trusted events there, kept in an isolated world (`Page.createIsolatedWorld`) where page code

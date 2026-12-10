@@ -56,7 +56,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `not_opened` | `tabs.close` on a tab this session didn't open (claimed tabs are released, never closed) |
 | `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
 | `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
-| `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document |
+| `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document (an action without `expect` first follows a re-render: see `retargeted` under Actions) |
 | `not_hit` | a click's point lands on something else (covered; `error.data.covered_by` says what, when abu can name it) |
 | `not_focused` | `input.press` with a `ref`: focus isn't in that field |
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
@@ -198,6 +198,13 @@ action left a JavaScript dialog open (it opened one): answer it with `dialog.ans
 against (`null` for `full`). `diff` text is unified hunks (`@@ -a,n +b,m @@`, 2 lines of context); when the
 diff would be longer than the snapshot, it's `full` instead. `none` means nothing changed, or the page
 couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
+
+A ref whose element is gone (a re-render replaced it with a new node) is `stale_ref`, except in an action
+without `expect`: that one acts on the one element of the same document that now has the ref's role and
+accessible name, and its result has `retargeted: true` and the new ref under the param that held the old one
+(`ref`, or `to` for a drag). No such element, several, a ref named by its text (`clickable`, `draggable`,
+`focusable`) or without a name, an element that is still there but changed, `expect` set, or a method that
+only reads (`page.inspect`, a snapshot's `ref`): `stale_ref`, as before.
 
 **`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], force?: false, expect?, expect_download?: false}`
 or `{tab, x, y, …}` → `{delivered, hit?, forced?, covered_by?, download?, observation}`. `delivered`: the press

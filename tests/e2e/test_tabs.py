@@ -4,6 +4,7 @@ import queue
 import unittest
 
 from harness import Browser, abu_client
+from test_page import ref
 
 
 def wait_event(c, name, timeout=10):
@@ -59,6 +60,32 @@ class Tabs(unittest.TestCase):
                     self.assertNotIn(e["event"], ("page.loaded", "tab.closed"))
             other.close()
 
+    def test_user_page_opened_tab_is_never_closed(self):
+        # The user's own page opens a tab while a session works in it: the session may work in the new tab too,
+        # but abu never closes a tab the user's page opened. It can only let go of it.
+        with Browser() as b:
+            held = lambda: {t["tab"]: t["held"] for t in b.c.call("tabs.list")["tabs"]}
+            user = next(t for t, h in held().items() if h is None)
+            b.c.call("tabs.claim", tab=user)
+            b.c.call("page.navigate", tab=user, url=b.url("newtab.html"))
+            snap = b.c.call("page.snapshot", tab=user)["snapshot"]
+            b.c.call("input.click", tab=user, ref=ref(snap, "link", "New tab"))
+            e = wait_event(b.c, "tab.opened")["params"]
+            child = e["tab"]
+            self.assertEqual(e["opener"], user)
+            self.assertEqual(held()[child], {"session": "e2e", "how": "claimed"})
+            self.assertIn("Nothing here.", b.c.call("page.snapshot", tab=child)["snapshot"])      # usable
+            with self.assertRaises(abu_client.AbuError) as cm:
+                b.c.call("tabs.close", tab=child)
+            self.assertEqual((cm.exception.code, cm.exception.applied), ("not_opened", "no"))
+            self.assertIn(child, held())                                                           # still there
+            b.c.call("tabs.release", tab=child)
+            self.assertIsNone(held()[child])                                                       # the user's, still open
+
+            # The other way round: a tab abu opens itself stays closable.
+            mine = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]
+            self.assertEqual(held()[mine], {"session": "e2e", "how": "opened"})
+            self.assertEqual(b.c.call("tabs.close", tab=mine), {"closed": True})
 
 
 class TwoAgents(unittest.TestCase):

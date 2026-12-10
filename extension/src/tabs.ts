@@ -133,7 +133,7 @@ export async function endSession(session: string, letGo: (tab: number) => Promis
 
 export async function close(session: string, tab: number) {
   await held(tab, session);
-  if (holds.get(tab)!.how !== "opened") fail("not_opened", "that tab is the user's (claimed): release it instead of closing it");
+  if (holds.get(tab)!.how !== "opened") fail("not_opened", "abu didn't open that tab (it is claimed, or a page opened it): release it instead of closing it");
   await chrome.tabs.remove(tab).catch(() => {});
   for (let i = 0; i < 20; i++) {
     if (!(await chrome.tabs.get(tab).then(() => true, () => false))) {
@@ -152,14 +152,15 @@ export async function activate(session: string, tab: number) {
   return {};
 }
 
-/** Page-opened tabs (target=_blank, window.open, noopener too) belong to whoever holds the tab that opened them.
+/** Page-opened tabs (target=_blank, window.open, noopener too) go to whoever holds the tab that opened them, as
+ * `claimed`: usable, but abu didn't open them (a page did, maybe the user's own), so they are never closed.
  * The source comes from webNavigation: `tabs.onCreated`'s `openerTabId` is a tab-strip hint that can name the
  * active tab instead of the one whose page opened the new tab, which would hand the tab to the wrong session. */
 async function adopt(tab: number, opener: number, url: string) {
   await load();
   const h = holds.get(opener);
   if (!h || holds.has(tab)) return;
-  holds.set(tab, { session: h.session, how: "opened", opened_by: h.session });
+  holds.set(tab, { session: h.session, how: "claimed" });
   await save();
   emit("tab.opened", { tab, opener, url, untrusted: true }, h.session);
 }

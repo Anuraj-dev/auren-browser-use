@@ -152,13 +152,19 @@ class Page(unittest.TestCase):
         self.assertFalse(listed[tab]["active"])                              # all of this in a background tab
 
     def test_page_opened_tabs_are_held(self):
+        # What a page opens is the session's to work in (an agent clicks a link, the popup is the next page it
+        # reads) but not abu's to close, even when the page is in a tab abu opened: held as claimed.
         tab, s = self.open("newtab.html")
         for name in ("New tab", "Without opener"):                # noopener: Chrome doesn't name the opener tab
             self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "link", name))
-            new = self.event("tab.opened", tab=None, opener=tab)
-            self.addCleanup(self.close_if_ours, new["tab"])
+            new = self.event("tab.opened", tab=None, opener=tab)["tab"]
             listed = {t["tab"]: t for t in self.c.call("tabs.list")["tabs"]}
-            self.assertEqual(listed[new["tab"]]["held"], {"session": "e2e", "how": "opened"}, name)
+            self.assertEqual(listed[new]["held"], {"session": "e2e", "how": "claimed"}, name)
+            self.assertIn("Nothing here.", self.c.call("page.snapshot", tab=new)["snapshot"])       # usable
+            e = self.fails("not_opened", "tabs.close", tab=new)
+            self.assertEqual(e.applied, "no")
+            self.eval(new, "setTimeout(() => window.close(), 50); 1")                                 # the page closes its own tab
+            self.event("tab.closed", new)
 
     def test_download_and_trusted_clicks(self):
         tab, s = self.open("click.html")
@@ -532,7 +538,7 @@ class BlockedDocuments(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "the popup never opened")
             time.sleep(0.1)
         pop = pops[0]
-        self.c.call("tabs.claim", tab=pop)                  # held already as opened by the opener's session; claiming is a no-op
+        self.c.call("tabs.claim", tab=pop)                  # held already (claimed) by the opener's session; claiming is a no-op
         for method, params in [("page.snapshot", {}), ("page.eval", {"expression": "document.body.innerText"}),
                                ("page.screenshot", {}), ("input.press", {"keys": "a"})]:
             e = self.fails("blocked_site", method, tab=pop, **params)

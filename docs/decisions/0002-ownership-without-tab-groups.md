@@ -10,3 +10,5 @@ Only `opened` tabs can be closed; claimed tabs are released. Tab groups are not 
 
 **Consequences.** Works in every window type. The user can't see which tabs are the agent's from the tab
 strip; the TUI status screen and `abu tabs` show it. The record dies with the browser, like tab ids do.
+
+See also 0010: a tab a page opens is held as claimed, not opened.

@@ -53,7 +53,7 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `no_tab` | the tab doesn't exist (closed) |
 | `not_held` | the tab isn't held (opened or claimed) by this session |
 | `held_by_other` | another session holds the tab |
-| `not_opened` | `tabs.close` on a tab this session didn't open (claimed tabs are released, never closed) |
+| `not_opened` | `tabs.close` on a tab `tabs.open` didn't make for this session (claimed tabs, and tabs a page opened, are released, never closed) |
 | `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
 | `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
 | `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document |
@@ -95,7 +95,8 @@ the next turn. Also happens by itself after `idle_detach` seconds without page w
 
 **`tabs.list`** → `{tabs: [{tab, window, window_type, active, url, title, held}], untrusted: true}`
 - every tab in every window; `window_type` is `normal`, `app` or `popup`;
-- `held`: `null`, or `{session, how: "opened" | "claimed"}`.
+- `held`: `null`, or `{session, how: "opened" | "claimed"}`. `opened`: made by `tabs.open`. `claimed`: taken
+  with `tabs.claim`, or opened by a page in a tab the session holds (`tab.opened`).
 
 **`tabs.open`** `{url, active?: false}` → `{tab, url, title, focus_may_move, loading?, untrusted: true}`. Opens
 in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
@@ -107,7 +108,7 @@ session holds it; a no-op if this session already does.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
-**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`. Checks the tab is really gone; a page
+**`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the tab is really gone; a page
 that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
 
 **`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
@@ -271,7 +272,7 @@ warning or a save dialog waiting for the user); `input.click`'s `download` gets 
 |---|---|
 | `page.navigated` | `{tab, url, same_document}`: the top frame committed (`same_document` for history API changes) |
 | `page.loaded` | `{tab, url, title}`: the top frame finished loading |
-| `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `opened` |
+| `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `claimed`: usable, never closed ([decision 0010](decisions/0010-page-opened-tabs-are-claimed.md)) |
 | `tab.closed` | `{tab}` |
 | `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
 | `filechooser.opened` | `{tab, chooser, multiple}`: answer with `files.set {chooser}` (only while attached) |

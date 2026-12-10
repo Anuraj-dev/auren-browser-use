@@ -119,7 +119,8 @@ removes them on exit only if they are still its own (same inode, same instance i
   Limit: if the host itself dies inside the grace, nobody sends `session.end`; those holds stay until the
   browser restarts (the tabs remain open and usable).
 - A tab opened by a page in a tab the session holds (a `target=_blank` link, `window.open`) is held as
-  `opened` by the same session, and a `tab.opened` event says so.
+  `claimed` by the same session, and a `tab.opened` event says so: the session can work in it, but a page
+  made it (maybe the user's own), not `tabs.open`, so it is never closed (decision 0010).
 - New tabs open in the background (`active: false`) in the last-focused normal window: no window is raised,
   no focus moves. If there is no normal window (only app windows), a normal window is created with
   `focused: false`; window managers may still focus it, and the result says `focus_may_move: true`. Real

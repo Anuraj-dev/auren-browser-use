@@ -171,6 +171,7 @@ class Connection:
         except (OSError, ValueError):
             pass
         self._closed = True
+        self._file.close()  # with close(), the last hold on the socket
         with self._lock:
             waiting, self._waiting = self._waiting, {}
         for q in waiting.values():
@@ -217,7 +218,7 @@ class Connection:
 
     @property
     def closed(self) -> bool:
-        """True once the host has hung up on this connection (the browser went away): calls raise NotConnected."""
+        """True once the connection is over (close(), or the host hung up): calls raise NotConnected."""
         return self._closed
 
     def next_event(self, timeout: float | None = None) -> dict | None:
@@ -225,10 +226,13 @@ class Connection:
         return self.events.get(timeout=timeout)
 
     def close(self) -> None:
+        """Hangs up; safe to call twice."""
+        self._closed = True
         try:
-            self._sock.close()
+            self._sock.shutdown(socket.SHUT_RDWR)  # the reader's makefile holds the socket open: this ends its read
         except OSError:
             pass
+        self._sock.close()
 
     def __enter__(self):
         return self

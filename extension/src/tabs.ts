@@ -25,10 +25,10 @@ export function load(): Promise<void> {
 
 const save = () => (badge(), chrome.storage.session.set({ holds: Object.fromEntries(holds) }));
 
-/** The toolbar icon counts the tabs agents hold, in the cursor's orange; no badge when they hold none. */
+/** The toolbar icon counts the tabs agents hold, in the cursor's cobalt; no badge when they hold none. */
 export function badge() {
   void chrome.action.setBadgeText({ text: holds.size ? String(holds.size) : "" }).catch(() => {});
-  void chrome.action.setBadgeBackgroundColor({ color: "#D97757" }).catch(() => {});
+  void chrome.action.setBadgeBackgroundColor({ color: "#4D62CC" }).catch(() => {});
   void chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch(() => {});
 }
 

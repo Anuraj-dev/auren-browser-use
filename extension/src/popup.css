@@ -1,5 +1,5 @@
 /* The toolbar popup (popup.ts). Tokens match the setup guide (src/guide.html), so the two read as one product.
-   Orange means one thing only: an agent is acting in a tab. */
+   Cobalt (the cursor's colour) means one thing only: an agent is acting in a tab. */
 :root {
   color-scheme: light dark;
   --ink: #1d1d1f;
@@ -10,8 +10,8 @@
   --hover: #ececef;
   --bg: #ffffff;
   --go: #1f7a4a;
-  --act: #c4552f;          /* text-safe cursor orange on light */
-  --act-fill: #d97757;     /* the cursor's own orange */
+  --act: #4d62cc;          /* the cursor's cobalt: 5.3:1 on white, safe as text */
+  --act-fill: #4d62cc;     /* the cursor's own cobalt */
   --warn: #8a5a00;
   --warn-bg: #fdf6e3;
   --warn-line: #f0dca8;
@@ -30,8 +30,8 @@
     --hover: #2a2a30;
     --bg: #18181b;
     --go: #6fcf97;
-    --act: #ec9a7c;
-    --act-fill: #d97757;
+    --act: #8c9cf0;          /* lighter cobalt for text on dark: 6.9:1 */
+    --act-fill: #4d62cc;
     --warn: #e9c46a;
     --warn-bg: #2a2416;
     --warn-line: #4a3d1c;

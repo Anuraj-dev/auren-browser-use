@@ -190,8 +190,9 @@ What Chromium needed (found while building M3):
 ### Cursor
 
 So a person watching can follow an agent, `cursor.ts` draws a cursor in the top frame of the page it acts on:
-an orange arrow that moves to each input point, a ring per press (a diamond for the right button, one ring per
-click of a double click), a grab and a release for a drag, chevrons for a scroll, and the session's name. The
+a cobalt arrow (#4D62CC, from the Auren mascot) that moves to each input point, a ring per press (a diamond for
+the right button, one ring per click of a double click), a grab and a release for a drag, and chevrons for a scroll.
+It carries no name: the arrow alone says an agent is at work, and the popup says which. The
 arrow's shape and motion are adapted from Open Browser Use (MIT): springs along the best of a few curved paths,
 turned along the path and narrowed by speed, a short straight "scoot" for small moves, a brief wiggle on arrival,
 and a scale-and-blur in and out (it fades after 15 s idle). Its tip is the input point, and each action's effect

@@ -220,7 +220,9 @@ diff would be longer than the snapshot, it's `full` instead. `none` means nothin
 couldn't be observed (a dialog is open, or the page may not be read); `text` is empty then.
 
 **`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], expect?, expect_download?: false}`
-→ `{delivered, download?, observation}`. `delivered`: the press and release reached the element.
+→ `{delivered, download?, observation}`. `delivered`: the press and release reached the element. A press that
+none of which reached the element (it moved, as when the browser's debugging bar appears) is aimed and sent
+once more, after the guards are checked again.
 `expect_download: true` waits up to 60 s for a download that starts during the click and returns
 `{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
 `attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
@@ -230,7 +232,9 @@ Trusted callers may also pass `{tab, x, y}` (viewport CSS px; offered over MCP o
 `mcp_coordinates = true`) or `strategy: "script"` (not over MCP).
 
 **`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
-`{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click,
+`{check: "ok" | "lines" | "differs" | "unchecked", value?, observation}`. Focuses the field with a real click
+(if that click misses because the field moved, it focuses the field directly: only the keys decide whether
+the text landed),
 selects what it holds when `replace`, types with `Input.insertText`, then reads the field back: `ok` it holds
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it

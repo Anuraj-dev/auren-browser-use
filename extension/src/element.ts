@@ -331,7 +331,7 @@ const ARM = String.raw`function(field, g) {
   if (!formOk()) return {guard: 'same_form'};
   const f0 = print();
   const holds = () => print() === f0 && urlOk() && titleOk() && valueOk() && formOk();
-  const st = {down: false, up: false, click: false, keys: 0, blocked: 0, changed: false, stray: 0, cut: [], holds};
+  const st = {down: false, up: false, click: false, touched: false, keys: 0, blocked: 0, changed: false, missed: 0, stray: 0, cut: [], holds};
   const MOUSE = /^(pointer|mouse|click|auxclick|dblclick|contextmenu|wheel)/;
   // A listener on window doesn't see into closed shadow roots, so the window one asks the innermost closed
   // root (abu holds it) what the pointer is over or where the focus is, and stops a stray event before any
@@ -357,11 +357,12 @@ const ARM = String.raw`function(field, g) {
     if (e.type === 'keyup') { if (st.cut.includes(e.code)) swallow(); return; }
     const stop = () => { swallow(); st.blocked++; if (e.type === 'keydown') st.cut.push(e.code); };
     if (!holds()) { st.changed = true; return stop(); }
-    if (i === 0 && roots.length && !reaches(e)) { st.stray++; return stop(); }
+    if (i === 0 && roots.length && !reaches(e)) { st[MOUSE.test(e.type) ? 'missed' : 'stray']++; return stop(); }
     const path = e.composedPath(), inner = i === roots.length, anchor = inner ? el : roots[i].host;
     if (MOUSE.test(e.type)) {
-      if (!path.includes(anchor)) { st.stray++; return stop(); }
+      if (!path.includes(anchor)) { st.missed++; return stop(); }
       if (!inner) return;
+      st.touched = true;
       if (e.type === 'mousedown') st.down = true;
       else if (e.type === 'mouseup') st.up = true;
       else if (e.type === 'click' || e.type === 'auxclick') st.click = true;
@@ -384,8 +385,13 @@ const ARM = String.raw`function(field, g) {
   return {token};
 }`;
 
-/** `cut`: the keys (DOM codes) whose key-down was stopped, so never reached the page. */
-export interface Delivery { down: boolean; up: boolean; click: boolean; keys: number; blocked: number; changed: boolean; stray: number; cut: string[] }
+/**
+ * `touched`: some pointer event did reach the target (a pointerdown counts, even when it stops the mousedown).
+ * `missed`: pointer events stopped for landing elsewhere; `stray`: keys and text stopped for it. Kept apart:
+ * `input.type` goes on after a focusing click that missed, and only its keys say whether the text landed.
+ * `cut`: the keys (DOM codes) whose key-down was stopped, so never reached the page.
+ */
+export interface Delivery { down: boolean; up: boolean; click: boolean; touched: boolean; keys: number; blocked: number; changed: boolean; missed: number; stray: number; cut: string[] }
 
 export interface Armed {
   /** What reached the target so far; null when its document is gone (it navigated). */
@@ -420,7 +426,7 @@ export async function arm(tab: number, session: string, t: Target, expect: Expec
   const token = r.token!;
   const armed: Armed = {
     state: () => inFrame(tab, t.frame, `function() { const s = (globalThis.__abuArms || {})['${token}'];
-      return s ? {down: s.down, up: s.up, click: s.click, keys: s.keys, blocked: s.blocked, changed: s.changed, stray: s.stray, cut: s.cut} : null; }`).catch((e) => {
+      return s ? {down: s.down, up: s.up, click: s.click, touched: s.touched, keys: s.keys, blocked: s.blocked, changed: s.changed, missed: s.missed, stray: s.stray, cut: s.cut} : null; }`).catch((e) => {
       if (e.code === "dialog_open") throw e;
       return null;
     }),

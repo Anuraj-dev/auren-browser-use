@@ -73,7 +73,7 @@ async function pressed(armed: el.Armed, hadExpect: boolean): Promise<boolean> {
   const d = await armed.state();
   el.delivered(d, hadExpect);
   if (!d) return true; // the document went away under the click: it navigated
-  if (!d.down && !d.click && d.stray) fail("not_hit", "the press landed on something else (it moved or got covered); it was stopped", "unknown");
+  if (!d.down && !d.click && d.missed) fail("not_hit", "the press landed on something else (it moved or got covered); it was stopped", "unknown");
   return d.click || d.down;
 }
 
@@ -136,7 +136,15 @@ export function click(tab: number, session: string, p: P) {
         if (!(await el.callOn(tab, t, `function() { if (!${armed.holds}) return false; this.click(); return true; }`))) changedBefore(p.expect !== undefined);
       } else {
         sent();
-        if ((await pressAt(tab, pt.x, pt.y, opts)) === "done") delivered = await pressed(armed, p.expect !== undefined);
+        const press = async (at: { x: number; y: number }) =>
+          (await pressAt(tab, at.x, at.y, opts)) === "done" ? await pressed(armed!, p.expect !== undefined) : true;
+        delivered = await press(pt).catch(async (e) => {
+          // The element moved from under the press, as it does when the browser's "started debugging" bar appears just
+          // after abu attaches. Once more, but only if nothing at all reached it: it may act on pointerdown alone.
+          if (byPoint || !(e instanceof AbuError && e.code === "not_hit") || (await armed!.state())?.touched !== false) throw e;
+          await el.checkExpect(tab, p.expect, t, fs);       // a frame's own watch doesn't cover the page around it
+          return press(await el.aim(tab, t).catch(() => Promise.reject(e)));   // can't aim again: the first answer stands
+        });
       }
       const result: Record<string, unknown> = { delivered };
       if (downloads) result.download = await awaitDownload(downloads, page);

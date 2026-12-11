@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Composer that moves under the focusing click</title>
+<style>body{margin:0;height:100vh;display:flex;flex-direction:column;justify-content:flex-end} [role=textbox]{height:22px;margin:8px;border:1px solid}</style>
+<p id=sent></p>
+<div id=msg contenteditable role=textbox aria-label="Message @Raja"></div>
+<button onclick="sent.textContent += 'Clicked'">Go</button>
+<button onpointerdown="event.preventDefault(); sent.textContent += 'Down'">Menu</button>
+<div id=bar></div>
+<script>
+  // Chrome's "started debugging" bar resizes the page just after abu attaches, so a composer at the bottom can
+  // move between the aim and the press (?on=pointermove) or between the press and the release (?on=pointerdown).
+  const on = new URLSearchParams(location.search).get('on');
+  addEventListener(on, () => { bar.style.height = '56px'; }, {capture: true, once: true});
+  msg.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    sent.textContent += 'Sent: ' + msg.textContent;
+    msg.textContent = '';
+  });
+</script>

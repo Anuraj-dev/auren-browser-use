@@ -225,6 +225,30 @@ class Page(unittest.TestCase):
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
         self.assertIn('"Sent: ping"', r["observation"]["text"])
 
+    def test_click_when_the_button_moves_under_the_pointer(self):
+        # The same bar, under a plain click: the whole press misses, so abu aims again and clicks once.
+        tab, s = self.open("composer-shift.html?on=pointermove")
+        r = self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "button", "Go"), expect={"name": "Go"})
+        self.assertTrue(r["delivered"])
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Clicked")
+
+    def test_a_press_that_partly_reached_its_button_is_not_sent_again(self):
+        # A control that acts on pointerdown (and so never gets a mousedown), moved before the release: no retry.
+        tab, s = self.open("composer-shift.html?on=pointerdown")
+        self.fails("not_hit", "input.click", tab=tab, ref=ref(s["snapshot"], "button", "Menu"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Down")
+
+    def test_type_when_the_field_moves_under_the_focusing_click(self):
+        # Right after abu re-attaches, the browser's "started debugging" bar resizes the page: the click that
+        # focuses the field can miss it. The text still goes into the field, so it is typed and sent.
+        for on in ("pointermove", "pointerdown"):        # the whole click misses; only the release does
+            with self.subTest(on=on):
+                tab, s = self.open(f"composer-shift.html?on={on}")
+                r = self.c.call("input.type", tab=tab, ref=ref(s["snapshot"], "textbox", "Message @Raja"),
+                                text="hello", submit=True)
+                self.assertEqual(r["check"], "ok")
+                self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: hello")
+
     def test_enter_after_type_refuses_text_the_page_rewrote(self):
         tab, s = self.open("rewrite.html")
         text = s["snapshot"]

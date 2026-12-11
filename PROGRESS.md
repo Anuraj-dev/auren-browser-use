@@ -311,6 +311,18 @@ the client's timeout, with Auren's browser lock held), though protocol.md promis
 Test: `test_close_of_a_page_asking_to_confirm_leaving` (on the old extension `tabs.close` is still blocked when the test's 20 s are up).
 55 headless e2e pass.
 
+### A page that moves right after abu attaches (2026-12-11, found in Auren)
+- Seen in real use: after a pause, an approved message was typed into Discord but not sent (`not_focused`).
+  Re-attaching shows Chrome's "started debugging" bar, which resizes the page, so the click that focuses the
+  composer missed. Its stopped pointer events were counted with stray keys, and Enter was refused.
+- Pointer misses (`missed`) and stray keys or text (`stray`) are counted apart now. A click of which
+  nothing reached the element (not even a pointerdown) is aimed again and sent once, guards re-checked.
+- Headless Chromium has no such bar: `composer-shift.html` moves the page the same way.
+- Not covered: a bar appearing between a click's press and release still reports `delivered: true` (as before).
+- Two narrow races from review, left as they are: a hover panel holding an iframe that appears under the second aim
+  could take the press (a first press has the same race); and a handler that moved the typed text elsewhere while
+  the composer already held exactly that text would still get Enter in the composer (it sends what was asked).
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

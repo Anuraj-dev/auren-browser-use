@@ -20,6 +20,7 @@ Phase 1 of auren-browser-use (`abu`): the browser layer for Auren, replacing Ope
 See docs/decisions/. Summary:
 - 0001 profile identity by a nonce in extension storage (E1 proved it).
 - 0002 ownership kept by the extension, no tab groups (they fail in app windows, E2).
+  (2026-12-11: tab groups are now used to show agents' tabs; they never decide ownership. See 0002, amended.)
 - 0003 one socket per host, named by identity, flock per identity; no central daemon.
 - 0004 AX-tree snapshots, durable refs, no fuzzy fallback.
 - 0005 plain threads, hand-rolled MCP.
@@ -293,6 +294,62 @@ Known limits (recorded, not fixed):
 - `input.type` doesn't hold `expect.value` on the field it is typing into.
 - Another session's `turn.end` can clear a Cancel on a tab it had in its turn.
 - When the host drops mid-request, the Python client raises `NotConnected`, with no `applied` to go by.
+
+### `tabs.close` on a page that asks "Leave site?" (2026-12-11)
+Found by Auren's live check: `tabs.close` hung until a person or `dialog.answer` answered the dialog (90 s, until
+the client's timeout, with Auren's browser lock held), though protocol.md promises `dialog_open`.
+- Cause: `close()` awaited `chrome.tabs.remove`, which doesn't settle while a beforeunload dialog is open, so the
+  2 s poll that reports `dialog_open` was never reached. It starts the removal now and lets the poll decide. The
+  hold is untouched until the tab is really gone (`tabs.onRemoved` lets go of it); a "Stay" answer leaves it held.
+  It was the only `chrome.tabs.remove` in the extension.
+- A second `tabs.close` while the dialog is open is refused at once with `dialog_open` (`applied: "no"`): a second
+  `remove()` makes Chrome leave without asking, and before the fix the second call queued behind the hung first
+  one. The guard is on a known beforeunload dialog only: a tab with an alert or confirm up still closes, as before.
+- Known limits: a page whose close takes over 2 s with no dialog (a busy `beforeunload`) is reported as
+  `dialog_open` too, and `tab.closed` follows; with the debugger detached (after `turn.end`, or the idle detach, even for a dialog
+  that was already up) abu doesn't know the dialog: the first close says `dialog_open` without a `dialog.opened` event, so abu can't answer it, a
+  `page.snapshot` on the tab hung for the 15 s it was given, and a second close still closes the tab.
+Test: `test_close_of_a_page_asking_to_confirm_leaving` (on the old extension `tabs.close` is still blocked when the test's 20 s are up).
+55 headless e2e pass.
+
+### A page that moves right after abu attaches (2026-12-11, found in Auren)
+- Seen in real use: after a pause, an approved message was typed into Discord but not sent (`not_focused`).
+  Re-attaching shows Chrome's "started debugging" bar, which resizes the page, so the click that focuses the
+  composer missed. Its stopped pointer events were counted with stray keys, and Enter was refused.
+- Pointer misses (`missed`) and stray keys or text (`stray`) are counted apart now. A click of which
+  nothing reached the element (not even a pointerdown) is aimed again and sent once, guards re-checked.
+- Headless Chromium has no such bar: `composer-shift.html` moves the page the same way.
+- Not covered: a bar appearing between a click's press and release still reports `delivered: true` (as before).
+- Two narrow races from review, left as they are: a hover panel holding an iframe that appears under the second aim
+  could take the press (a first press has the same race); and a handler that moved the typed text elsewhere while
+  the composer already held exactly that text would still get Enter in the composer (it sends what was asked).
+
+### Known limits, not being fixed (2026-12-11, second review)
+- A click at a point, or the read of a page's HTTP status, can still race a navigation into a blocked document
+  within milliseconds.
+- A page that cancels a submit, sends by script, clears a required field and calls `checkValidity()` can still be
+  reported with `invalid`.
+
+### Chat apps (2026-12-11, found in Auren on WhatsApp Web)
+- A `tabindex=0` wrapper around the chat list was shown as one `focusable`: no row had a ref, and a click on a chat
+  name pressed the middle of the list. A tab stop with no role of its own that holds rows or something clickable
+  is no longer a control (`chatlist.html` has the structure).
+- Known limits: such a wrapper has no ref any more, so `input.press` can't name it (click inside it, then press
+  without `ref`); one with a `cursor: pointer` or `onclick` of its own is still one `clickable`; rows with only an
+  `addEventListener` handler and a default cursor get no ref. A row whose own text changes on `mousedown` (an
+  unread count clearing) stops the rest of the click: `stale_ref` or `expect_failed` with `applied: "unknown"`,
+  though the page may have acted on the press.
+- A plain list or an article inside a tab stop doesn't count as rows: that tab stop stays a `focusable` (a key-handling
+  panel of text), found in review. Known limits: once such a panel has the focus the browser names it from its content,
+  without a list's bullets, so a ref to it goes stale (`input.press` with that ref fails; it is how main behaves, not
+  caused by this branch); and a `focusable` inside another bare tab stop that wraps an article or list keeps no ref
+  of its own.
+- `input.click`, `input.type` and `input.press` take `observe: false` (no settle wait, no snapshot), for a caller
+  that reads for itself. Not offered by the CLI or MCP tools.
+- Known limits of `observe: false`: the result can come before the page reacted (a navigation not started, a
+  dialog opened by a timer not in the result), and abu stops keeping a background tab drawing at once, so
+  updates a page makes from animation frames can show up to about a second late; a form that submits itself again
+  about 100 ms after the action is missed by `invalid`, which is read right away.
 
 ## Next step
 

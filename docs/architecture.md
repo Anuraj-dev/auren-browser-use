@@ -103,9 +103,9 @@ removes them on exit only if they are still its own (same inode, same instance i
 ## Tabs and ownership
 
 - Every tab in every window type is visible to `tabs.list`.
-- The record is `tabId → {session, how: "opened" | "claimed", opened_by, group, asked}` (`asked`: the URL
-  `tabs.open` was given, normalised, so a redirected page is found again). `opened_by` is the session that
-  created the tab and never changes.
+- The record is `tabId → {session, how: "opened" | "claimed", opened_by, group, asked, landed}` (`asked` and
+  `landed`: the URL `tabs.open` was given and the other page it ended on, normalised, so a redirected page is found
+  again, only while the tab still shows it). `opened_by` is the session that created the tab and never changes.
 - Rules: a session can act only in tabs it holds. `tabs.claim` on a tab another session holds fails
   (`held_by_other`); claiming a tab you already hold is a no-op and keeps `how`. `tabs.close` closes only tabs
   the session holds as `opened`. `tabs.release` drops the hold; a released opened tab is the user's from then
@@ -124,22 +124,26 @@ removes them on exit only if they are still its own (same inode, same instance i
   made it (maybe the user's own), not `tabs.open`, so it is never closed (decision 0010).
 - Tab groups: every tab a session opens or claims goes into a Chrome tab group in its window, titled by the
   `group` argument or by default the session name without its suffix (`--no-group` / `group: false` opts out).
-  A claimed tab moves even out of a group the user made. `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId`
-  (one flat key, so no title can collide with an object's built-in keys). Without a recorded group, or if it is
-  gone (the user ungrouped or closed it), the tab joins a group already in the window with exactly that title (an
-  earlier run's, another agent's, the user's), so a new run of an agent doesn't make a second "claude-code" group;
-  only if there's none is a new one made. Tabs never move across windows, so one title can have a group per
-  window. A new group gets a random colour from Chrome's nine, preferring one no other group in the window uses.
-  Group creation is serialised so parallel opens share one group. Grouping retries while Chrome refuses edits (a
-  tab being dragged) for about a second, then gives up with `group: null`; it never fails the open or claim,
-  and windows other than normal ones aren't grouped. abu never ungroups and never closes a group: when a session
-  ends, its tabs stay open in their groups (only the record is dropped). Adopted tabs (below) join the opener's
-  group.
-- `tabs.open` reuses before it opens: a tab already showing the URL that the session holds is returned, one
-  nobody holds is claimed, one another session holds is skipped (`new_tab: true` always opens). Tabs a session
-  released or the user took back from it are kept in a `returned` record (`tab → sessions`, cleared by an
-  explicit claim or the tab closing) and never claimed again by `open`. Pinned tabs aren't grouped. Each
-  candidate is re-checked inside its tab queue, so a lost race falls through to the next one or a new tab.
+  A tab in a group of the user's own (one abu neither made nor joined) is never moved out of it, whether claimed,
+  reused or opened by a page there; the ids of the groups abu used are kept after a session ends.
+  `chrome.storage.session` keeps `"session\ntitle\nwindowId" → groupId` (one flat key, so no title can collide
+  with an object's built-in keys). Without a recorded group, or if it is gone (the user ungrouped or closed it),
+  the tab joins a group already in the window with exactly that title (an earlier run's, another agent's, the
+  user's), so a new run of an agent doesn't make a second "claude-code" group; only if there's none is a new one
+  made. Tabs never move across windows, so one title can have a group per window. A new group gets a random colour
+  from Chrome's nine, preferring one no other group in the window uses. Group creation is serialised so parallel
+  opens share one group. Grouping retries while Chrome refuses edits (a tab being dragged) for about a second, then
+  gives up with `group: null`; it never fails the open or claim, and windows other than normal ones aren't grouped.
+  abu never ungroups and never closes a group: when a session ends, its tabs stay open in their groups (only the
+  session's record is dropped). Adopted tabs (below) join the opener's group.
+- `tabs.open` reuses before it opens: a tab already showing the URL that the session holds is returned, and one
+  another session holds is skipped (`new_tab: true` always opens). A tab nobody holds is the user's, and is claimed
+  only with `claim: true`: the CLI and MCP send it (an agent asked for a page wants the one already open), while a
+  plain socket client like Auren never takes over a tab by naming a URL. Tabs a session released or the user took
+  back from it are kept in a `returned` record (`tab → sessions`, cleared by an explicit claim or the tab closing)
+  and never claimed again by `open`. Pinned tabs aren't grouped. Each
+  candidate is re-checked inside its tab queue, so a lost race falls through to the next one or a new tab, and is
+  reloaded or activated in that same step, never after it was let go of.
 - New tabs open in the background (`active: false`) in the last-focused normal window: no window is raised,
   no focus moves. If there is no normal window (only app windows), a normal window is created with
   `focused: false`; window managers may still focus it, and the result says `focus_may_move: true`. Real
@@ -294,7 +298,7 @@ frame). An about:blank or about:srcdoc document is judged by the origin it inher
   own checks); `abu mcp` doesn't offer them, nor cookies or storage. It does offer coordinate clicks, hovers,
   wheels and drops (unless config.toml says `mcp_coordinates = false`), only in frames the site lists allow,
   each reporting what the point hit; and `force` on a ref click, a script click past a cover that keeps the
-  site lists and guards and says what covered the element (decision 0010).
+  site lists and guards and says what covered the element (decision 0011).
 - **Other extensions' frames.** Chrome drops an extension's debugger from a page while a frame of another
   extension loads in it, and refuses to attach while one is there. abu re-attaches (for about 3 s) and
   sends reads again; a command that acts on the page is never sent again (the page may be another document

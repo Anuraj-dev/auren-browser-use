@@ -1,7 +1,7 @@
 /**
  * Real input through chrome.debugger (docs/architecture.md, Input): click with aiming and a watch on the
  * trusted events, type with read-back, keys, wheel, selects, hover and file inputs. Every method runs inside
- * the tab's queue (page.ts) and returns an observation.
+ * the tab's queue (page.ts) and returns an observation (click, type and press: unless `observe: false`).
  */
 import { AbuError, acting, fail } from "./errors";
 import * as cursor from "./cursor";
@@ -17,20 +17,30 @@ async function dispatch(tab: number, method: string, params: object): Promise<bo
   return (await el.orDialog(tab, cdp(tab, method, params))) !== el.DIALOG;
 }
 
-/** `submit`: the action may have sent a form; if the page stayed put, the fields that kept it back are reported. */
-async function finish<T extends object>(tab: number, session: string, w: Watch, result: T, expectNav = false, submit?: Submit) {
-  const settled = await settle(tab, w, expectNav);
+/**
+ * `submit`: the form the action may have sent; if the page stayed put, the fields that kept it back are reported.
+ * `look: false`: no wait for the page and no snapshot, so the session's baseline stays what it last saw.
+ */
+async function finish<T extends object>(tab: number, session: string, w: Watch, result: T, expectNav = false, submit?: SubmitWatch | null, look = true) {
+  const settled = look && (await settle(tab, w, expectNav));
   const invalid = submit && !w.nav ? await invalidFields(tab, submit) : null;
-  return { ...result, ...(invalid ? { invalid } : {}), observation: await observe(session, tab, settled), untrusted: true };
+  return { ...result, ...(invalid ? { invalid } : {}), observation: look ? await observe(session, tab, settled) : null, untrusted: true };
+}
+
+/** The `observe` parameter of input.click, input.type and input.press: false for a caller that reads for itself. */
+function observes(p: P): boolean {
+  if (p.observe !== undefined && typeof p.observe !== "boolean") fail("bad_request", "observe must be true or false");
+  return p.observe !== false;
 }
 
 /**
- * The fields that keep a form from being sent: on a submit the browser checks every field and sends nothing
- * while one fails (required, pattern, type=email...). `click`: `this` must be the form's submit button (or in
- * it); `field`: `this` is the input Enter went to; `focused`: the focused input. Null when no submit was
- * attempted or nothing is invalid. Checked by `validity`, which fires no events.
+ * Watches, from before the input, the form it may submit. `click`: `this` must be the form's submit button (or in
+ * it); `field`: `this` is the input Enter goes to; `focused`: the focused input. When the browser holds a submit
+ * back (a field fails required, pattern, type=email...) it fires `invalid` at the fields and no `submit`. Null when
+ * the input can't submit a form; else held() names, after the input, the fields that kept it back. A form the page
+ * sends itself and then clears isn't held back.
  */
-const INVALID = `function(kind) {
+const SUBMIT_WATCH = `function(kind) {
   const el = kind === 'focused' ? deepActive() : kind === 'field' ? (box(this) || this) : this;
   if (!el || !el.closest) return null;
   let form = el.form;
@@ -40,19 +50,43 @@ const INVALID = `function(kind) {
     form = b.form;
   } else if (el.tagName !== 'INPUT') return null; // Enter sends a form only from an input
   if (!form || form.noValidate) return null;
-  const bad = [...form.elements].filter(e => e.willValidate && !e.validity.valid);
-  return bad.length ? bad.slice(0, 10) : null;
+  let submitted = false, refused = false;
+  const on = e => {
+    if (e.type === 'submit') submitted = submitted || e.target === form;
+    else refused = refused || e.target.form === form;
+  };
+  // neither event leaves a shadow root: listen at the form's own
+  const root = form.getRootNode() === document ? window : form.getRootNode();
+  const listen = method => ['submit', 'invalid'].forEach(type => root[method](type, on, true));
+  listen('addEventListener');
+  setTimeout(() => listen('removeEventListener'), 120000);
+  return {held() {
+    listen('removeEventListener');
+    const bad = refused && !submitted ? [...form.elements].filter(e => e.willValidate && !e.validity.valid) : [];
+    return bad.length ? bad.slice(0, 10) : null;
+  }};
 }`;
 
 type Submit = { kind: "click" | "field"; t: el.Target } | { kind: "focused" };
+interface SubmitWatch { objectId: string; frame: el.Frame }
 
-/** What the page says about each field that blocked a submit: its ref (if a snapshot gave it one), name and message. */
-async function invalidFields(tab: number, s: Submit): Promise<{ ref?: string; role: string; name: string; message: string }[] | null> {
+/** Puts SUBMIT_WATCH up, right before the input; null when there's no form to watch. */
+async function watchSubmit(tab: number, s: Submit): Promise<SubmitWatch | null> {
   try {
     const frame = s.kind === "focused" ? el.mainFrame(await el.frames(tab)) : s.t.frame;
-    const list = s.kind === "focused"
-      ? await el.inFrame(tab, frame, `function() { return (${INVALID}).call(null, 'focused'); }`, false)
-      : await el.callOn(tab, s.t, INVALID, [s.kind], false);
+    const r = s.kind === "focused"
+      ? await el.inFrame(tab, frame, `function() { return (${SUBMIT_WATCH}).call(null, 'focused'); }`, false)
+      : await el.callOn(tab, s.t, SUBMIT_WATCH, [s.kind], false);
+    return r?.objectId ? { objectId: r.objectId, frame } : null;
+  } catch {
+    return null; // only a report about the page: the action goes on without it
+  }
+}
+
+/** What the page says about each field that blocked a submit: its ref (if a snapshot gave it one), name and message. */
+async function invalidFields(tab: number, s: SubmitWatch): Promise<{ ref?: string; role: string; name: string; message: string }[] | null> {
+  try {
+    const list = (await el.send(tab, "Runtime.callFunctionOn", { objectId: s.objectId, functionDeclaration: "function() { return this.held(); }" })).result;
     if (list?.subtype !== "array") return null;
     const props = (await el.send(tab, "Runtime.getProperties", { objectId: list.objectId, ownProperties: true })).result as any[];
     const out = [];
@@ -60,7 +94,7 @@ async function invalidFields(tab: number, s: Submit): Promise<{ ref?: string; ro
       const objectId = p.value.objectId;
       const { node } = await el.send(tab, "DOM.describeNode", { objectId });
       const msg = await el.send(tab, "Runtime.callFunctionOn", { objectId, functionDeclaration: "function() { return this.validationMessage; }", returnByValue: true });
-      const hit = await el.describe(tab, frame, node.backendNodeId);
+      const hit = await el.describe(tab, s.frame, node.backendNodeId);
       out.push({ ...(hit?.ref ? { ref: hit.ref } : {}), role: hit?.role ?? "", name: hit?.name ?? "", message: String(msg.result?.value ?? "").slice(0, 300) });
     }
     return out.length ? out : null;
@@ -97,12 +131,16 @@ function clickOptions(p: P) {
   return { button, bit, count, modifiers: modifierBits(p.modifiers) };
 }
 
-/** A real click at (x, y) (the watch is armed by the caller). A pressed button is always let go. */
-async function pressAt(tab: number, x: number, y: number, o: ReturnType<typeof clickOptions>): Promise<"dialog" | "done"> {
+/**
+ * A real click at (x, y) (the watch is armed by the caller). A pressed button is always let go. `check` runs with
+ * the pointer there, before each press, and stops the click by throwing.
+ */
+async function pressAt(tab: number, x: number, y: number, o: ReturnType<typeof clickOptions>, check?: () => Promise<unknown>): Promise<"dialog" | "done"> {
   let down: object | null = null;
   try {
     if (!(await dispatch(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers: o.modifiers }))) return "dialog";
     for (let c = 1; c <= o.count; c++) {
+      await check?.();
       const ev = { x, y, button: o.button, clickCount: c, modifiers: o.modifiers };
       down = ev;
       if (!(await dispatch(tab, "Input.dispatchMouseEvent", { ...ev, type: "mousePressed", buttons: o.bit }))) return "dialog";
@@ -121,7 +159,7 @@ async function pressed(armed: el.Armed, hadExpect: boolean): Promise<boolean> {
   const d = await armed.state();
   el.delivered(d, hadExpect);
   if (!d) return true; // the document went away under the click: it navigated
-  if (!d.down && !d.click && d.stray) fail("not_hit", "the press landed on something else (it moved or got covered); it was stopped", "unknown");
+  if (!d.down && !d.click && d.missed) fail("not_hit", "the press landed on something else (it moved or got covered); it was stopped", "unknown");
   return d.click || d.down;
 }
 
@@ -180,7 +218,7 @@ const changedBefore = (hadExpect: boolean): never =>
  * what covered it (`covered_by`).
  */
 export function click(tab: number, session: string, p: P) {
-  const opts = clickOptions(p);
+  const opts = clickOptions(p), look = observes(p);
   if (p.strategy !== undefined && p.strategy !== "script") fail("bad_request", "strategy must be \"script\" or left out");
   if (p.force !== undefined && typeof p.force !== "boolean") fail("bad_request", "force must be true or false");
   const at = p.ref === undefined ? pointOf(p) : null;
@@ -210,13 +248,26 @@ export function click(tab: number, session: string, p: P) {
     let armed: el.Armed | null = null;
     try {
       armed = await el.arm(tab, session, t, p.expect, { types: CLICK_EVENTS });
+      const submit = await watchSubmit(tab, { kind: "click", t });
       let delivered = true;
       if (!pt) {
         sent();
         if (!(await el.callOn(tab, t, `function() { if (!${armed.holds}) return false; this.click(); return true; }`))) changedBefore(p.expect !== undefined);
       } else {
         sent();
-        if ((await pressAt(tab, pt.x, pt.y, opts)) === "done") delivered = await pressed(armed, p.expect !== undefined);
+        // A point click judges the frame under the point again before the button goes down: the move there can bring
+        // a blocked frame up under it. The page has seen the move, so this never says `applied: "no"`.
+        const recheck = at ? async () => el.frameAt(tab, await el.frames(tab), at.x, at.y)
+          .catch((e: AbuError) => Promise.reject(new AbuError(e.code, e.message, "unknown", e.data))) : undefined;
+        const press = async (to: { x: number; y: number }) =>
+          (await pressAt(tab, to.x, to.y, opts, recheck)) === "done" ? await pressed(armed!, p.expect !== undefined) : true;
+        delivered = await press(pt).catch(async (e) => {
+          // The element moved from under the press, as it does when the browser's "started debugging" bar appears just
+          // after abu attaches. Once more, but only if nothing at all reached it: it may act on pointerdown alone.
+          if (at || !(e instanceof AbuError && e.code === "not_hit") || (await armed!.state())?.touched !== false) throw e;
+          await el.checkExpect(tab, p.expect, t, fs);       // a frame's own watch doesn't cover the page around it
+          return press(await el.aim(tab, t).catch(() => Promise.reject(e)));   // can't aim again: the first answer stands
+        });
       }
       const result: Record<string, unknown> = { delivered };
       if (pointed) result.hit = pointed.hit;
@@ -225,7 +276,7 @@ export function click(tab: number, session: string, p: P) {
         if (coveredBy) result.covered_by = coveredBy;
       }
       if (downloads) result.download = await awaitDownload(downloads, page);
-      return await finish(tab, session, w, result, false, { kind: "click", t });
+      return await finish(tab, session, w, result, false, submit, look);
     } finally {
       downloads?.stop();
       w.stop();
@@ -311,7 +362,7 @@ async function keysLanded(armed: el.Armed, hadExpect: boolean) {
 }
 
 export function press(tab: number, session: string, p: P) {
-  const k = parseKeys(p.keys);
+  const k = parseKeys(p.keys), look = observes(p);
   return acting(async (sent) => {
     const fs = await el.frames(tab);
     let t: el.Target | null = null;
@@ -335,10 +386,11 @@ export function press(tab: number, session: string, p: P) {
         // The keys go to whatever has the focus, but a guarded field is held to its text up to the key, as with a ref.
         if (p.expect?.field !== undefined) armed = await el.arm(tab, session, await el.resolve(tab, p.expect.field, now), p.expect, { types: KEY_EVENTS });
       }
+      const enter = k.key === "Enter" && !k.modifiers;
+      const submit = enter ? await watchSubmit(tab, t ? { kind: "field", t } : { kind: "focused" }) : null;
       sent();
       if ((await pressKey(tab, k)) && armed) await keysLanded(armed, p.expect !== undefined);
-      const enter = k.key === "Enter" && !k.modifiers;
-      return await finish(tab, session, w, {}, false, enter ? (t ? { kind: "field", t } : { kind: "focused" }) : undefined);
+      return await finish(tab, session, w, {}, false, submit, look);
     } finally {
       w.stop();
       void armed?.off();
@@ -408,7 +460,7 @@ async function setValue(tab: number, session: string, t: el.Target, p: P, sent: 
     if (r.refused) fail("bad_request", "the field doesn't take that value: dates go as 2024-12-31, times as 13:45, months as 2024-12, weeks as 2024-W52, colours as #12ab34, ranges as a number in range", "no");
     const result: Record<string, unknown> = { check: r.now === p.text ? "ok" : "differs" };
     if (r.now !== p.text) result.value = r.now; // the page's handlers changed it
-    return await finish(tab, session, w, result);
+    return await finish(tab, session, w, result, false, null, p.observe !== false);
   } finally {
     w.stop();
     void armed?.off();
@@ -446,7 +498,7 @@ const unpressed = (e: unknown): never => {
 export function type(tab: number, session: string, p: P) {
   if (typeof p.text !== "string") fail("bad_request", "input.type needs text");
   const text: string = p.text, replace = p.replace !== false, submit = p.submit === true;
-  const hadExpect = p.expect !== undefined;
+  const hadExpect = p.expect !== undefined, look = observes(p);
   return acting(async (sent) => {
     const fs = await el.frames(tab);
     const t = await el.resolve(tab, p.ref, fs);
@@ -458,7 +510,7 @@ export function type(tab: number, session: string, p: P) {
     const pt = await el.aim(tab, t).catch((e) => (e instanceof AbuError && e.code === "not_hit" ? null : Promise.reject(e)));
     if (pt) cursor.show(tab, { kind: "type", x: pt.x, y: pt.y });
     const w = await watch(tab);
-    const unchecked = () => finish(tab, session, w, { check: "unchecked" });
+    const unchecked = () => finish(tab, session, w, { check: "unchecked" }, false, null, look);
     let armed: el.Armed | null = null;
     try {
       armed = await el.arm(tab, session, t, p.expect, { types: [...CLICK_EVENTS, ...KEY_EVENTS], focus: true, typing: true });
@@ -513,8 +565,8 @@ export function type(tab: number, session: string, p: P) {
       }
       const result: Record<string, unknown> = { check: got.r };
       if (got.r === "differs" && !secret) result.value = got.now!.slice(0, 4000);
-      const entered = submit && got.r === "ok";
-      if (entered) {
+      let form: SubmitWatch | null = null;
+      if (submit && got.r === "ok") {
         // The page's handlers may have changed the text since the read-back (the `change` the read-back fires,
         // a debounced `input` handler): Enter goes out only while the field holds what was read. It is read again
         // here, and in the page at the key itself (element.ts, ARM), so no handler runs in between.
@@ -524,6 +576,7 @@ export function type(tab: number, session: string, p: P) {
           return el.arm(tab, session, t, { field: p.ref, value: got.now }, { types: KEY_EVENTS, focus: true }).catch(rewritten);
         })().catch(unpressed);
         try {
+          form = await watchSubmit(tab, { kind: "field", t });
           if (await pressKey(tab, parseKeys("Enter"))) {
             try {
               await keysLanded(armed, hadExpect);
@@ -538,7 +591,7 @@ export function type(tab: number, session: string, p: P) {
           void enter.off();
         }
       }
-      return await finish(tab, session, w, result, false, entered ? { kind: "field", t } : undefined);
+      return await finish(tab, session, w, result, false, form, look);
     } finally {
       w.stop();
       void armed?.off();

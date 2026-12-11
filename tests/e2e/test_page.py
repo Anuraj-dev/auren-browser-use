@@ -181,6 +181,72 @@ class Page(unittest.TestCase):
         r = self.c.call("input.click", tab=tab, ref=ref(text, "button", "Add item"), strategy="script")
         self.assertIn('"Item 2"', r["observation"]["text"])
 
+    # --- observe: false ---
+
+    def test_click_without_observation(self):
+        tab, s = self.open("click.html")
+        text = s["snapshot"]
+        add = ref(text, "button", "Add item")
+        r = self.c.call("input.click", tab=tab, ref=add, observe=False)
+        self.assertEqual((r["delivered"], r["observation"]), (True, None))
+        self.assertEqual(self.eval(tab, "list.children.length"), 1)
+        for bad in ("false", 0, None):
+            self.fails("bad_request", "input.click", tab=tab, ref=add, observe=bad)
+        self.assertEqual(self.eval(tab, "list.children.length"), 1)
+        e = self.fails("not_hit", "input.click", tab=tab, ref=ref(text, "button", "Covered"), observe=False)
+        self.assertEqual(e.applied, "no")
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "link", "Download inner"), expect_download=True, observe=False)
+        self.assertTrue(r["download"]["path"].endswith(".html"), r)
+        r = self.c.call("input.click", tab=tab, ref=ref(text, "button", "Ask"), observe=False)
+        self.assertEqual((r["dialog"]["type"], r["observation"]), ("confirm", None))
+        self.c.call("dialog.answer", tab=tab, dialog=r["dialog"]["id"], accept=True)
+
+    def test_type_without_observation(self):
+        tab, s = self.open("form.html")
+        msg = ref(s["snapshot"], "textbox", "Message")
+        r = self.c.call("input.type", tab=tab, ref=msg, text="ping", submit=True, observe=False)
+        self.assertEqual((r["check"], r["observation"]), ("ok", None))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
+        r = self.c.call("input.type", tab=tab, ref=ref(s["snapshot"], "textbox", "Shouty"), text="hi", observe=False)
+        self.assertEqual((r["check"], r["value"], r["observation"]), ("differs", "HI", None))
+        self.fails("bad_request", "input.type", tab=tab, ref=msg, text="x", observe="no")
+        self.assertEqual(self.eval(tab, "msg.value"), "ping")
+        self.eval(tab, "document.body.insertAdjacentHTML('afterbegin', '<input id=day type=date aria-label=Day>'); 1")
+        day = ref(self.c.call("page.snapshot", tab=tab)["snapshot"], "Date", "Day")
+        r = self.c.call("input.type", tab=tab, ref=day, text="2024-12-31", observe=False)
+        self.assertEqual((r["check"], r["observation"]), ("ok", None))
+        self.assertEqual(self.eval(tab, "day.value"), "2024-12-31")
+
+    def test_press_without_observation(self):
+        tab, s = self.open("form.html")
+        msg = ref(s["snapshot"], "textbox", "Message")
+        self.c.call("input.type", tab=tab, ref=msg, text="pong")
+        r = self.c.call("input.press", tab=tab, ref=msg, keys="Enter", observe=False)
+        self.assertEqual(r["observation"], None)
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: pong")
+        self.fails("bad_request", "input.press", tab=tab, keys="Enter", observe=1)
+
+        tab, s = self.open("agentfix.html")                             # a held-back submit is still reported
+        email = ref(s["snapshot"], "textbox", "Email")
+        self.c.call("input.type", tab=tab, ref=email, text="a@b.example", observe=False)
+        r = self.c.call("input.press", tab=tab, ref=email, keys="Enter", observe=False)
+        self.assertEqual(([f["name"] for f in r["invalid"]], r["observation"]), (["Name"], None))
+        r = self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "button", "Place order"), observe=False)
+        self.assertEqual([f["name"] for f in r["invalid"]], ["Name"])
+
+    def test_observation_after_unobserved_actions(self):
+        tab, s = self.open("click.html")
+        add = ref(s["snapshot"], "button", "Add item")
+        for _ in range(2):
+            self.c.call("input.click", tab=tab, ref=add, observe=False)
+        o = self.c.call("input.click", tab=tab, ref=add)["observation"]
+        self.assertEqual((o["kind"], o["base"]), ("diff", s["revision"]))      # against what the session last saw
+        for item in ("Item 1", "Item 2", "Item 3"):
+            self.assertIn(f'+    - text: "{item}"', o["text"].splitlines())
+        self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "link", "Go to blank"), observe=False)
+        o = self.c.call("page.wait", tab=tab, text="Nothing here.")["observation"]
+        self.assertEqual(o["kind"], "full")                                     # another document
+
     # --- typing ---
 
     def test_type_checks(self):
@@ -224,6 +290,30 @@ class Page(unittest.TestCase):
         self.assertEqual(r["check"], "ok")
         self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: ping")
         self.assertIn('"Sent: ping"', r["observation"]["text"])
+
+    def test_click_when_the_button_moves_under_the_pointer(self):
+        # The same bar, under a plain click: the whole press misses, so abu aims again and clicks once.
+        tab, s = self.open("composer-shift.html?on=pointermove")
+        r = self.c.call("input.click", tab=tab, ref=ref(s["snapshot"], "button", "Go"), expect={"name": "Go"})
+        self.assertTrue(r["delivered"])
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Clicked")
+
+    def test_a_press_that_partly_reached_its_button_is_not_sent_again(self):
+        # A control that acts on pointerdown (and so never gets a mousedown), moved before the release: no retry.
+        tab, s = self.open("composer-shift.html?on=pointerdown")
+        self.fails("not_hit", "input.click", tab=tab, ref=ref(s["snapshot"], "button", "Menu"))
+        self.assertEqual(self.eval(tab, "sent.textContent"), "Down")
+
+    def test_type_when_the_field_moves_under_the_focusing_click(self):
+        # Right after abu re-attaches, the browser's "started debugging" bar resizes the page: the click that
+        # focuses the field can miss it. The text still goes into the field, so it is typed and sent.
+        for on in ("pointermove", "pointerdown"):        # the whole click misses; only the release does
+            with self.subTest(on=on):
+                tab, s = self.open(f"composer-shift.html?on={on}")
+                r = self.c.call("input.type", tab=tab, ref=ref(s["snapshot"], "textbox", "Message @Raja"),
+                                text="hello", submit=True)
+                self.assertEqual(r["check"], "ok")
+                self.assertEqual(self.eval(tab, "sent.textContent"), "Sent: hello")
 
     def test_enter_after_type_refuses_text_the_page_rewrote(self):
         tab, s = self.open("rewrite.html")
@@ -598,6 +688,27 @@ class BlockedDocuments(unittest.TestCase):
         self.assertEqual(d["message"], "Blocked dialog")
         e = self.fails("blocked_site", "dialog.answer", tab=pop, dialog=d["dialog"], accept=True)
         self.assertEqual(e.applied, "no")
+
+    def test_nothing_is_read_after_a_redirect_to_a_blocked_site(self):
+        tab = self.c.call("tabs.open", url=self.b.url("blank.html"), new_tab=True)["tab"]
+        self.addCleanup(self.close_if_ours, tab)
+        r = self.c.call("page.navigate", tab=tab, url=self.b.url("to-blocked"))
+        self.assertTrue(r["url"].startswith("http://blocked.localhost:"), r["url"])
+        self.assertNotIn("http_status", r)                  # read by a script in the document: not in this one
+        self.assertEqual(r["observation"]["kind"], "none")
+
+    def test_a_point_click_stops_when_a_blocked_frame_comes_up_under_the_pointer(self):
+        tab = self.c.call("tabs.open", url=self.b.url("trap.html"), new_tab=True)["tab"]
+        self.addCleanup(self.close_if_ours, tab)
+        got = lambda: self.c.call("page.eval", tab=tab, expression="got")["value"]
+        end = time.monotonic() + 10
+        while got() != ["ready"]:
+            self.assertLess(time.monotonic(), end, "the frame never loaded")
+            time.sleep(0.1)
+        e = self.fails("blocked_site", "input.click", tab=tab, x=80, y=40)
+        self.assertEqual(e.applied, "unknown")              # the page saw the move
+        time.sleep(0.3)
+        self.assertEqual(got(), ["ready"], "pressed inside the blocked frame")
 
     def test_frame_moving_to_a_blocked_site_mid_read(self):
         # The frame goes back and forth between an allowed and a blocked site while the page is read: a read whose

@@ -56,11 +56,11 @@ The first request on a connection must be `hello`. Anything else first gets `no_
 | `not_opened` | `tabs.close` on a tab `tabs.open` didn't make for this session (claimed tabs, and tabs a page opened, are released, never closed) |
 | `blocked_site` | the URL, the tab's page or the element's frame is blocked by the site lists |
 | `unsupported_page` | the page can't be acted on (`chrome://`, the Web Store, `file:`, another extension) |
-| `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document (an action without `expect` first follows a re-render: see `retargeted` under Actions) |
+| `stale_ref` | the ref's element is gone, its role or name changed, or the ref is from another document |
 | `not_hit` | a click's point lands on something else (covered; `error.data.covered_by` says what, when abu can name it) |
 | `not_focused` | `input.press` with a `ref`: focus isn't in that field |
 | `expect_failed` | a guard in `expect` didn't hold; `error.data` says which |
-| `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer`. `error.data` is `{dialog: {id, type, message, default}, answerable, untrusted: true}`; `answerable: false` when abu lost the debugger attachment that saw the dialog open (Chrome lets no other answer it): the user has to answer it in the browser |
+| `dialog_open` | a JavaScript dialog blocks the page: answer it with `dialog.answer`. `error.data` is `{dialog: {id, type, message, default}, answerable, untrusted: true}`; `answerable: false` when abu lost the debugger attachment that saw the dialog open (Chrome lets no other answer it): the user has to answer it in the browser. The `dialog_open` that `tabs.close` itself returns has no `error.data` |
 | `upload_denied` | a path is outside `upload_dirs`, or file URL access is off |
 | `user_cancelled` | the user cancelled debugging in this tab; allowed again after `turn.end` (one without `keep_cancel`) |
 | `debugger_busy` | DevTools or another extension is debugging the tab |
@@ -105,13 +105,15 @@ not wipe a Cancel the user pressed a moment before it, when the client hasn't ye
 - `held`: `null`, or `{session, how: "opened" | "claimed"}`. `opened`: made by `tabs.open`. `claimed`: taken
   with `tabs.claim`, or opened by a page in a tab the session holds (`tab.opened`).
 
-**`tabs.open`** `{url, active?: false, group?, new_tab?: false}` → `{tab, url, title, group, focus_may_move, reused?,
-loading?, net_error?, untrusted: true}`. First looks for a tab already showing the URL (ignoring the `#fragment`
-and a trailing `/` on the path; scheme and host case-insensitive): one this session holds is returned as it is
-(`reused: "held"`; a tab the session opened also matches the URL it was opened with, so a redirect still
-matches), one nobody holds is claimed (`reused: "claimed"`, as `tabs.claim`), one another session holds is
-skipped, and so is one this session released or the user took back from it (an explicit `tabs.claim` still can).
-Among several, one the session holds wins, then the active tab, then the most recently used. A reused tab isn't
+**`tabs.open`** `{url, active?: false, group?, new_tab?: false, claim?: false}` → `{tab, url, title, group,
+focus_may_move, reused?, loading?, net_error?, untrusted: true}`. First looks for a tab already showing the URL
+(`#fragment` included, a trailing `/` on the path ignored; scheme and host case-insensitive): one this session holds
+is returned as it is (`reused: "held"`). When `tabs.open` ended on another page than the URL it was given (a
+redirect, say to `/login`), that URL finds the tab too, as long as it still shows the page it landed on. Tabs the
+session doesn't hold are left alone unless `claim: true`: then one nobody holds is claimed (`reused: "claimed"`, as
+`tabs.claim`), except one this session released or the user took back from it (an explicit `tabs.claim` still can).
+One another session holds is always skipped. `abu open` and the MCP `open` tool send `claim: true`. Among several,
+one the session holds wins, then the active tab, then the most recently used. A reused tab isn't
 reloaded unless it shows Chrome's error page or Chrome discarded it; either way the call waits for its load like a
 new tab. `active: true` selects it. `new_tab: true` skips the search. Otherwise opens a new tab
 in the background of the last-focused normal window (or a new unfocused normal window when there's none). Held
@@ -127,15 +129,21 @@ edits for about a second). Grouping never fails the request.
 
 **`tabs.claim`** `{tab, group?}` → `{tab, url, title, group, untrusted: true}`. The user's tab (any window type, app
 windows included) becomes the session's to work in. It stays the user's: never closed. It moves into the
-session's tab group (`group` as in `tabs.open`), out of any group the user made; in an app or popup window it
-can't be grouped (`group: null`), and neither can a pinned tab (grouping would unpin it). `held_by_other` if another session holds it; if this session already does, it
+session's tab group (`group` as in `tabs.open`), unless it is in a group of the user's own (one abu neither made
+nor joined): there it stays, and the result's `group` is that one. In an app or popup window it can't be grouped
+(`group: null`), and neither can a pinned tab (grouping would unpin it). `held_by_other` if another session holds it; if this session already does, it
 stays where it is unless `group` names another group, which it then moves to.
 
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
 **`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the
-tab is really gone; a page
-that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
+tab is really gone, for about 2 s. A page that asks "Leave site?" keeps it open: `dialog_open`, `applied:
+"unknown"`, after those 2 s, with a `dialog.opened` event while abu is attached to the tab. The tab stays held:
+`dialog.answer` leaves or stays. Closing again while that dialog is open is refused at once with `dialog_open`
+(`applied: "no"`), because Chrome would leave without asking. Once the debugger is detached (after `turn.end`,
+or the idle detach, which also comes for a dialog that was already up) abu doesn't know about the dialog: a first
+close still says `dialog_open`, with no event, and a second one closes the tab. A page that takes longer than 2 s to close, with no dialog, gets the same error, and
+`tab.closed` follows when it does go.
 
 **`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
 over MCP as `activate`: a tab that doesn't draw (its window hidden) can be screenshotted then.
@@ -145,7 +153,7 @@ over MCP as `activate`: a tab that doesn't draw (its window hidden) can be scree
 **`page.navigate`** `{tab, url}` or `{tab, action: "back" | "forward" | "reload"}` →
 `{url, title, http_status?, net_error?, observation, untrusted: true}`. `http_status`: the top document's HTTP
 status (`404`, `500`, ...; read from its `PerformanceNavigationTiming.responseStatus` after the load, absent when
-unknown). `net_error`: the load failed (`Page.navigate`'s `errorText` or `webNavigation.onErrorOccurred`, e.g.
+unknown, or when the load ended on a page the site lists block, which isn't read). `net_error`: the load failed (`Page.navigate`'s `errorText` or `webNavigation.onErrorOccurred`, e.g.
 `"net::ERR_CONNECTION_REFUSED"`) and the tab shows Chrome's error page; navigating away from that page works.
 While another extension's frame keeps the debugger out of the
 page (`extension_frame`, nothing sent yet), it navigates through the tabs API instead and returns
@@ -193,7 +201,9 @@ than fits; not the page's own scroller), a `draggable="true"` element, and an el
 (`tabindex` 0 or more, with no control inside it). One with no role of its own shows as `scrollable`,
 `draggable` or `focusable` (the last two named by their text, like `clickable`; a scroll container only by
 its accessible name, since its text keeps changing); one with a role keeps it and says `[scrollable]` or
-`[draggable]` after its ref (`- button "Card" [ref=e3] [draggable]`). Same-origin links show their path, others the full URL. Named containers
+`[draggable]` after its ref (`- button "Card" [ref=e3] [draggable]`). A tab stop with no role of its own that
+holds rows (row, tree item, option, grid, tree) or something clickable is a wrapper for the
+keyboard, not a `focusable`: what's inside gets refs of its own (a chat list's rows). Same-origin links show their path, others the full URL. Named containers
 (region, group, dialog, table, grid, list, tree, form, article, tabpanel, landmarks, figure) get a ref too
 where they are shown (not in `interactive` snapshots): to drop on, or to scope a snapshot to. Date, time and
 colour inputs are one line each (`Date`, `DateTime`, `InputTime`, `ColorWell`) with their value.
@@ -258,16 +268,19 @@ if fetch/XHR requests the page started during the action are still out then, abu
 in all) and for quiet again, so a click that loads something shows what it loaded. `settled: false`: the page
 didn't get quiet in time (the observation is what it showed then).
 
-A ref whose element is gone (a re-render replaced it with a new node) is `stale_ref`, except in an action
-without `expect`: that one acts on the one element of the same document that now has the ref's role and
-accessible name, and its result has `retargeted: true` and the new ref under the param that held the old one
-(`ref`, or `to` for a drag). No such element, several, a ref named by its text (`clickable`, `draggable`,
-`focusable`) or without a name, an element that is still there but changed, `expect` set, or a method that
-only reads (`page.inspect`, a snapshot's `ref`): `stale_ref`, as before.
+`input.click`, `input.type` and `input.press` take `observe?: true`; a value that isn't `true` or `false` is
+`bad_request`. `observe: false` is for a caller that reads the page itself: the action is the same (guards,
+delivery and read-back checks, `invalid`, `download`, errors), but abu doesn't wait for the page to settle or
+snapshot it, and returns `observation: null`. The session's baseline stays what it was, so its next observation
+includes what these actions changed. The result comes back before the page has reacted: a navigation may not
+have started (`page.wait` for what should show), and `dialog` is there only for a dialog the input opened at
+once (a later one comes as `dialog.opened`).
 
-**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], force?: false, expect?, expect_download?: false}`
+**`input.click`** `{tab, ref, button?: "left", count?: 1, modifiers?: [], force?: false, expect?, expect_download?: false, observe?: true}`
 or `{tab, x, y, …}` → `{delivered, hit?, forced?, covered_by?, download?, invalid?, observation}`. `delivered`: the press
-and release reached the element. `button` `"right"` or `"middle"`; `count: 2` is a double-click.
+and release reached the element. A ref click's press none of which reached the element (it moved, as when the
+browser's debugging bar appears) is aimed and sent once more, after the guards are checked again. `button`
+`"right"` or `"middle"`; `count: 2` is a double-click.
 `expect_download: true` waits up to 60 s for a download that starts during the click and returns
 `{id, path, state, attribution}`. `chrome.downloads` doesn't say which tab started a download, so
 `attribution` is `"likely"` only when exactly one started in that window and its referrer is the tab's
@@ -276,20 +289,25 @@ page, else `"unknown"` (with every candidate in `candidates`). `download` is `nu
 `{tab, x, y}` (viewport CSS px, instead of `ref`) clicks a point: the frame there must be one the site lists allow
 (`blocked_site`, `unsupported_page` otherwise, nothing sent), and `hit` reports what the point landed on,
 `{role, name, ref?}` (the nearest element a snapshot would name; `ref` when the last snapshot gave it one) so a
-caller can see a miss. Offered over MCP unless config.toml says `mcp_coordinates = false`.
+caller can see a miss. The frame there is checked again with the pointer on the point, before each press: when the
+move brought a frame up that isn't allowed, nothing is pressed (the same errors, `applied: "unknown"`: the page saw
+the move). Offered over MCP unless config.toml says `mcp_coordinates = false`.
 `force: true` clicks the ref'd element by script (`element.click()`, no pointer) even when something covers it
 or it isn't visible: the site lists, the ref's stale check and the guards still hold. The result has
 `forced: true` and `covered_by` when abu could name what a real click would have hit. It needs a ref and a
 plain left click (`bad_request` with `x`, `y`, another button, `count` or modifiers). `strategy: "script"` does
 the same click without the report (trusted callers; not over MCP).
 `invalid`: the click was on a form's submit button, the page didn't navigate, and the browser held the form
-back because fields fail its checks (`required`, `pattern`, `type=email`, ...; read from `validity`, which fires
-no events): `[{ref?, role, name, message}]` in form order, at most 10. `ref` when the last snapshot gave the field
+back because fields fail its checks (`required`, `pattern`, `type=email`, ...): it fired `invalid` at them and no
+`submit`. A form the page sends itself (in its `submit` handler, or from a click it cancels) is not reported,
+whatever its fields hold afterwards. `[{ref?, role, name, message}]` in form order, at most 10. `ref` when the last snapshot gave the field
 one; `message` is the field's `validationMessage` (page text when the page sets its own). `input.press` with
 Enter in an input and `input.type` with `submit: true` report the same.
 
-**`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?}` →
-`{check: "ok" | "lines" | "differs" | "unchecked", value?, invalid?, observation}`. Focuses the field with a real click,
+**`input.type`** `{tab, ref, text, replace?: true, submit?: false, expect?, observe?: true}` →
+`{check: "ok" | "lines" | "differs" | "unchecked", value?, invalid?, observation}`. Focuses the field with a real click
+(if that click misses because the field moved, it focuses the field directly: only the keys decide whether
+the text landed),
 selects what it holds when `replace`, types with `Input.insertText`, then reads the field back: `ok` it holds
 the text (with `replace: false` the caret is moved to the end first, and the field must equal what it held
 plus the text); `lines` it holds it with line breaks joined; `differs` it
@@ -311,7 +329,7 @@ then read back (`differs` with `value` if the page's handlers changed it); a val
 `bad_request` (`applied: "no"`); `replace` and `submit` don't apply. `page.inspect` and `expect.value` read
 these fields' values too.
 
-**`input.press`** `{tab, keys, ref?, expect?}` → `{invalid?, observation}`. `keys` like `"Enter"`, `"Escape"`,
+**`input.press`** `{tab, keys, ref?, expect?, observe?: true}` → `{invalid?, observation}`. `keys` like `"Enter"`, `"Escape"`,
 `"Control+A"`, `"Shift+Tab"`: one combination per call. With `ref`, the keys go only if focus is in that field
 (`not_focused`). An `expect.field` and `expect.value` are checked right before the keys and again in the page
 at the key event itself, with or without `ref`: a field that no longer holds the text stops the key
@@ -363,7 +381,7 @@ warning or a save dialog waiting for the user); `input.click`'s `download` gets 
 | `page.loaded` | `{tab, url, title}`: the top frame finished loading |
 | `tab.opened` | `{tab, opener, url}`: a page in a held tab opened this one; now held as `claimed`: usable, never closed ([decision 0010](decisions/0010-page-opened-tabs-are-claimed.md)) |
 | `tab.closed` | `{tab}` |
-| `tab.released` | `{tab, by: "user"}`: the user took the tab back from the extension's popup; the session no longer holds it |
+| `tab.released` | `{tab, by: "user"}`: the user took the tab back from the extension's popup; the session no longer holds it. Sent before any reply that shows the tab unheld |
 | `dialog.opened` | `{tab, dialog, type: "alert" \| "confirm" \| "prompt" \| "beforeunload", message, default}` |
 | `filechooser.opened` | `{tab, chooser, multiple}`: answer with `files.set {chooser}` (only while attached) |
 | `debugger.detached` | `{tab, reason: "canceled_by_user"}`: the user cancelled debugging (other detaches are re-made, or come with `tab.closed`) |

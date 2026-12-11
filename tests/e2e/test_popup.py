@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import EXT, EXT_ID, Browser
+from harness import CHROMIUM, EXT, EXT_ID, Browser
 from test_tabs import wait_event
 
 HERE = Path(__file__).parent
@@ -48,7 +48,10 @@ class Popup(unittest.TestCase):
         with Browser(config='block = ["bank.example"]\n', args=("--remote-debugging-port=0",)) as b:
             [idle] = popup(b, {"text": True}, *shots("ready"))
             self.assertIn("Ready", idle)
-            self.assertIn("Chromium", idle)                       # where: browser and profile from the host
+            # CI runs Chrome for Testing under the name `chromium`: abu says which browser it really is
+            version = subprocess.run([CHROMIUM, "--version"], capture_output=True, text=True).stdout
+            where = "Google Chrome" if "Chrome for Testing" in version else "Chromium"
+            self.assertIn(where, idle)                            # browser and profile from the host
             self.assertIn("No agent is using this browser", idle)
             self.assertIn("abu setup agent claude", idle)
             self.assertIn("All except 1 blocked", idle)
@@ -72,6 +75,15 @@ class Popup(unittest.TestCase):
             held = {t["tab"]: t["held"] for t in b.c.call("tabs.list")["tabs"]}
             self.assertIsNone(held[opened], "taken back: no session holds it")
             self.assertIn(opened, held, "taking back never closes the tab")
+
+    def test_take_over_works_right_after_the_extension_restarts(self):
+        with Browser(args=("--remote-debugging-port=0",)) as b:
+            tab = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]
+            popup(b, {"wait": "opened by agent"}, {"stopWorker": True}, {"click": "button.take"},
+                  {"wait": "No agent is using this browser"})
+            c = b.new_connection("e2e")                           # the restarted extension started a new abu
+            self.addCleanup(c.close)
+            self.assertIsNone({t["tab"]: t["held"] for t in c.call("tabs.list")["tabs"]}[tab])
 
     def test_states_the_test_browser_cant_reach(self):
         """Drawn from fixtures: not set up, abu stopped, an old extension still running, uploads without file access."""

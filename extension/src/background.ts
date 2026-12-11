@@ -10,7 +10,6 @@ import * as tabs from "./tabs";
 import { inTab } from "./queue";
 import * as page from "./page";
 import * as input from "./input";
-import * as el from "./element";
 
 const HOST = "dev.auren.abu";
 const ACTING = new Set(["tabs.open", "tabs.close", "page.navigate", "files.set", "dialog.answer"]);
@@ -22,8 +21,7 @@ type Handler = (p: Params, session: string) => Promise<unknown>;
 const onPage = (f: (tab: number, session: string, p: Params) => Promise<unknown>, acts = false): Handler =>
   (p, s) => {
     debug.enterTurn(s, p.tab);
-    // an action without `expect` may follow its ref to the element a re-render put in its place (element.resolve)
-    return page.withPage(p.tab, s, () => el.retargeting(p.tab, acts && p.expect === undefined, p, () => f(p.tab, s, p)), acts);
+    return page.withPage(p.tab, s, () => f(p.tab, s, p), acts);
   };
 
 const handlers: Record<string, Handler> = {
@@ -64,7 +62,7 @@ const handlers: Record<string, Handler> = {
     return tabs.endSession(s, debug.detach);
   },
   "tabs.list": () => tabs.list(),
-  "tabs.open": (p, s) => tabs.open(s, { url: p.url, active: p.active, group: p.group, new_tab: p.new_tab }),
+  "tabs.open": (p, s) => tabs.open(s, { url: p.url, active: p.active, group: p.group, new_tab: p.new_tab, claim: p.claim }),
   // ownership changes wait for the tab's running action, so it never runs under another session's hold
   "tabs.claim": (p, s) => inTab(p.tab, () => tabs.claim(s, p.tab, p.group)),
   "tabs.release": (p, s) => inTab(p.tab, () => tabs.release(s, p.tab)),

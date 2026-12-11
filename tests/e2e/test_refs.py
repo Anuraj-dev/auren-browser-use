@@ -1,5 +1,6 @@
-"""Refs for what isn't a control (scroll containers, draggables, tab stops) and refs that follow a re-render."""
+"""Refs for what isn't a control (scroll containers, draggables, tab stops), and a ref whose element is gone."""
 
+import re
 import unittest
 
 from harness import Browser, abu_client
@@ -62,36 +63,42 @@ class Refs(unittest.TestCase):
         self.c.call("input.drag", tab=tab, ref=card, to=ref(s["snapshot"], "region", "Bin"))
         self.assertEqual(self.eval(tab, "log"), ["keybox click", "keybox key=x", "feed scrolled", "dropped:card"])
 
-    # --- refs after a re-render (rerender() swaps the buttons for new nodes, as a framework does) ---
+    def test_a_tab_stop_around_rows_does_not_swallow_them(self):
+        tab, s = self.open("chatlist.html")
+        chats = ("Sam Lee", "Book club", "Mum")
 
-    def test_ref_follows_a_rerender_to_the_one_element_like_it(self):
-        tab, s = self.open("rerender.html")
-        save = ref(s["snapshot"], "button", "Save")
-        self.eval(tab, "window.kept = one.firstChild; rerender(); 1")  # the old node is kept alive, but detached
-        r = self.c.call("input.click", tab=tab, ref=save)
-        self.assertTrue(r["delivered"])
-        self.assertIs(r["retargeted"], True)
-        self.assertNotEqual(r["ref"], save)
-        self.assertIn(f'- button "Save" [ref={r["ref"]}]', self.c.call("page.snapshot", tab=tab)["snapshot"].splitlines())
-        again = self.c.call("input.click", tab=tab, ref=save)               # the old ref keeps finding it
-        self.assertEqual((again["retargeted"], again["ref"]), (True, r["ref"]))
-        plain = self.c.call("input.click", tab=tab, ref=r["ref"])            # a live ref isn't retargeted
-        self.assertNotIn("retargeted", plain)
-        self.assertEqual(self.eval(tab, "log"), ["save", "save", "save"])
+        def row(snapshot: str, name: str) -> str:
+            m = re.search(rf'- clickable "{name} [^"]*" \[ref=(e\d+)\]', snapshot)
+            self.assertTrue(m, f"no clickable row {name!r} in:\n{snapshot}")
+            return m.group(1)
 
-    def test_no_retarget_when_ambiguous_gone_or_guarded(self):
+        for text in (s["snapshot"], self.c.call("page.snapshot", tab=tab, interactive=True)["snapshot"]):
+            self.assertEqual(len({row(text, name) for name in chats}), 3)
+            # the wrappers aren't one control; a tab stop with only text in it still is
+            self.assertEqual(re.findall(r'- focusable "([^"]*)"', text), ["Shortcuts Press N for a new chat"])
+        refs = {name: row(s["snapshot"], name) for name in chats}
+        for name in ("Mum", "Sam Lee", "Book club"):                 # the last one starts with the roving focus
+            self.assertTrue(self.c.call("input.click", tab=tab, ref=refs[name])["delivered"])
+            self.assertEqual(self.eval(tab, "opened.textContent"), "Open: " + name)
+        self.assertEqual(self.eval(tab, "log"), ["Mum", "Sam Lee", "Book club"])
+
+    def test_a_tab_stop_around_a_plain_list_keeps_its_ref(self):
+        tab, s = self.open("keylist.html")
+        panel = re.search(r'- focusable ".*Press R to refresh.*Press Q to quit" \[ref=(e\d+)\]', s["snapshot"]).group(1)    # (list markers in its name)
+        ref(s["snapshot"], "focusable", "Release notes")             # an article in a tab stop too
+        inter = self.c.call("page.snapshot", tab=tab, interactive=True)["snapshot"]
+        self.assertRegex(inter, rf'- focusable ".*Press Q to quit" \[ref={panel}\]')
+        self.assertTrue(self.c.call("input.click", tab=tab, ref=panel)["delivered"])     # (once focused, its ref goes stale: PROGRESS.md)
+
+    # --- an element that is gone ---
+
+    def test_a_gone_element_is_stale_even_when_one_other_looks_like_it(self):
         tab, s = self.open("rerender.html")
-        twin = ref(s["snapshot"], "button", "Twin")
-        save = ref(s["snapshot"], "button", "Save")
-        self.eval(tab, "rerender(); 1")
-        e = self.fails("stale_ref", "input.click", tab=tab, ref=twin)     # two buttons like it: no guessing
+        delete = ref(s["snapshot"], "button", "Delete")              # row A's, the first
+        self.eval(tab, "window.kept = a; a.remove(); 1")             # row B's is now the only "Delete" button
+        e = self.fails("stale_ref", "input.click", tab=tab, ref=delete)
         self.assertEqual(e.applied, "no")
-        e = self.fails("stale_ref", "input.click", tab=tab, ref=save, expect={"name": "Save"})   # expect: this exact element
-        self.assertEqual(e.applied, "no")
-        self.fails("stale_ref", "page.inspect", tab=tab, ref=save)           # reads don't follow either
-        self.eval(tab, "one.replaceChildren(); 1")
-        self.fails("stale_ref", "input.click", tab=tab, ref=save)            # nothing like it any more
-        self.assertEqual(self.eval(tab, "log"), [])
+        self.assertEqual(self.eval(tab, "log"), [])                   # and it wasn't clicked in its place
 
 
 if __name__ == "__main__":

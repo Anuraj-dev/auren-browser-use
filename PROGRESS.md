@@ -294,6 +294,23 @@ Known limits (recorded, not fixed):
 - Another session's `turn.end` can clear a Cancel on a tab it had in its turn.
 - When the host drops mid-request, the Python client raises `NotConnected`, with no `applied` to go by.
 
+### `tabs.close` on a page that asks "Leave site?" (2026-12-11)
+Found by Auren's live check: `tabs.close` hung until a person or `dialog.answer` answered the dialog (90 s, until
+the client's timeout, with Auren's browser lock held), though protocol.md promises `dialog_open`.
+- Cause: `close()` awaited `chrome.tabs.remove`, which doesn't settle while a beforeunload dialog is open, so the
+  2 s poll that reports `dialog_open` was never reached. It starts the removal now and lets the poll decide. The
+  hold is untouched until the tab is really gone (`tabs.onRemoved` lets go of it); a "Stay" answer leaves it held.
+  It was the only `chrome.tabs.remove` in the extension.
+- A second `tabs.close` while the dialog is open is refused at once with `dialog_open` (`applied: "no"`): a second
+  `remove()` makes Chrome leave without asking, and before the fix the second call queued behind the hung first
+  one. The guard is on a known beforeunload dialog only: a tab with an alert or confirm up still closes, as before.
+- Known limits: a page whose close takes over 2 s with no dialog (a busy `beforeunload`) is reported as
+  `dialog_open` too, and `tab.closed` follows; with the debugger detached (after `turn.end`, or the idle detach, even for a dialog
+  that was already up) abu doesn't know the dialog: the first close says `dialog_open` without a `dialog.opened` event, so abu can't answer it, a
+  `page.snapshot` on the tab hung for the 15 s it was given, and a second close still closes the tab.
+Test: `test_close_of_a_page_asking_to_confirm_leaving` (on the old extension `tabs.close` is still blocked when the test's 20 s are up).
+55 headless e2e pass.
+
 ## Next step
 
 Phase 1 complete: see HANDOFF.md. Phase 2 (moving Auren to abu) waits on the owner.

@@ -114,8 +114,13 @@ session holds it; a no-op if this session already does.
 **`tabs.release`** `{tab}` → `{}`. Drops the hold. A released opened tab is the user's from then on.
 
 **`tabs.close`** `{tab}` → `{closed: true}`. Only tabs held as `opened`, the ones `tabs.open` made. Checks the
-tab is really gone; a page
-that asks "Leave site?" gives `dialog_open` (with a `dialog.opened` event).
+tab is really gone, for about 2 s. A page that asks "Leave site?" keeps it open: `dialog_open`, `applied:
+"unknown"`, after those 2 s, with a `dialog.opened` event while abu is attached to the tab. The tab stays held:
+`dialog.answer` leaves or stays. Closing again while that dialog is open is refused at once with `dialog_open`
+(`applied: "no"`), because Chrome would leave without asking. Once the debugger is detached (after `turn.end`,
+or the idle detach, which also comes for a dialog that was already up) abu doesn't know about the dialog: a first
+close still says `dialog_open`, with no event, and a second one closes the tab. A page that takes longer than 2 s to close, with no dialog, gets the same error, and
+`tab.closed` follows when it does go.
 
 **`tabs.activate`** `{tab}` → `{}`. Selects it in its window. Doesn't raise or focus the window. Offered
 over MCP as `activate`: a tab that doesn't draw (its window hidden) can be screenshotted then.

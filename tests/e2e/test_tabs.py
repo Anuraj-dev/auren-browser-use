@@ -2,6 +2,7 @@
 
 import queue
 import subprocess
+import time
 import unittest
 
 from harness import CHROMIUM, Browser, abu_client
@@ -89,6 +90,45 @@ class Tabs(unittest.TestCase):
             mine = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]
             self.assertEqual(held()[mine], {"session": "e2e", "how": "opened"})
             self.assertEqual(b.c.call("tabs.close", tab=mine), {"closed": True})
+
+    def test_close_of_a_page_asking_to_confirm_leaving(self):
+        # A page that armed "Leave site?" after the user used it can't be closed until someone answers: tabs.close
+        # says so (dialog_open) within seconds, instead of waiting for that answer. The tab stays held until it's gone.
+        with Browser() as b:
+            held = lambda: {t["tab"]: t["held"] for t in b.c.call("tabs.list")["tabs"]}
+            tab = b.c.call("tabs.open", url=b.url("leave.html"))["tab"]
+            snap = b.c.call("page.snapshot", tab=tab)["snapshot"]
+            b.c.call("input.click", tab=tab, ref=ref(snap, "button", "Arm leave warning"))
+
+            start = time.monotonic()
+            with self.assertRaises(abu_client.AbuError) as cm:
+                b.c.call("tabs.close", tab=tab, timeout=20)         # it used to block until the dialog was answered
+            self.assertEqual((cm.exception.code, cm.exception.applied), ("dialog_open", "unknown"))
+            self.assertLess(time.monotonic() - start, 10)
+            d = wait_event(b.c, "dialog.opened")["params"]
+            self.assertEqual((d["tab"], d["type"]), (tab, "beforeunload"))
+            self.assertEqual(held()[tab], {"session": "e2e", "how": "opened"})      # still ours, still open
+
+            # Closing again must not get past the dialog (Chrome would leave without asking): only an answer does.
+            start = time.monotonic()
+            with self.assertRaises(abu_client.AbuError) as cm:
+                b.c.call("tabs.close", tab=tab, timeout=10)
+            self.assertEqual((cm.exception.code, cm.exception.applied), ("dialog_open", "no"))
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(held()[tab], {"session": "e2e", "how": "opened"})
+
+            b.c.call("dialog.answer", tab=tab, dialog=d["dialog"], accept=True)    # leave
+            self.assertEqual(wait_event(b.c, "tab.closed")["params"]["tab"], tab)
+            self.assertNotIn(tab, held())
+            self.assertEqual(b.c.call("status")["sessions"], {})                    # no hold left behind
+
+            plain = b.c.call("tabs.open", url=b.url("blank.html"))["tab"]           # a normal close is as before
+            self.assertEqual(b.c.call("tabs.close", tab=plain), {"closed": True})
+            asking = b.c.call("tabs.open", url=b.url("click.html"))["tab"]          # so is one with an alert or confirm up
+            snap = b.c.call("page.snapshot", tab=asking)["snapshot"]
+            b.c.call("input.click", tab=asking, ref=ref(snap, "button", "Ask"))
+            wait_event(b.c, "dialog.opened")
+            self.assertEqual(b.c.call("tabs.close", tab=asking), {"closed": True})
 
 
 class TwoAgents(unittest.TestCase):

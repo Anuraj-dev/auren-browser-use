@@ -2,6 +2,7 @@
  * Tabs and who holds them (docs/architecture.md, Tabs and ownership). The record lives in
  * chrome.storage.session: it survives service-worker restarts and dies with the browser, like tab ids.
  */
+import { openDialog } from "./debugger";
 import { fail } from "./errors";
 import { allows } from "./policy";
 import { emit } from "./link";
@@ -134,7 +135,11 @@ export async function endSession(session: string, letGo: (tab: number) => Promis
 export async function close(session: string, tab: number) {
   await held(tab, session);
   if (holds.get(tab)!.how !== "opened") fail("not_opened", "abu didn't open that tab (it is claimed, or a page opened it): release it instead of closing it");
-  await chrome.tabs.remove(tab).catch(() => {});
+  // A "Leave site?" dialog from an earlier close is still up: removing again would make Chrome leave without asking.
+  if (openDialog(tab)?.type === "beforeunload") fail("dialog_open", "a JavaScript dialog blocks the page: answer it with dialog.answer", "no");
+  // Not awaited: while a "Leave site?" dialog is open, remove() doesn't settle until someone answers it, and the
+  // poll below is what tells the caller. The tab stays held; onRemoved lets go of it once it's really gone.
+  void chrome.tabs.remove(tab).catch(() => {});
   for (let i = 0; i < 20; i++) {
     if (!(await chrome.tabs.get(tab).then(() => true, () => false))) {
       holds.delete(tab);
